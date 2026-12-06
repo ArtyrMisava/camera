@@ -36,6 +36,7 @@ import numpy as np
 
 from .engine import Analysis, make_engine
 from .overlay import overlay_moves
+from .panel import ControlPanel, mouse_to_canvas as panel_mouse_to_canvas
 from .pieces import (BoardReading, CellResult, PieceClassifier, TemplateSet, read_board,
                      reading_from_grid,
                      validate_position)
@@ -700,17 +701,68 @@ def _fit_copy(frame: np.ndarray, max_side: int) -> np.ndarray:
     return cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
 
 
-MISS_TEXT = "Доска не найдена — видно ли её наполовину?"
+WINDOW_NAME = "chess-assist"
+MISS_TEXT = "Доска не найдена"
 
 
-def _show(frame: np.ndarray, args, preview_pos: Optional[Tuple[int, int]]) -> None:
-    """Показ кадра в окне превью (с уменьшением, если включено)."""
+class WatchActions:
+    """Действия окна подсказок — общие для кнопок панели и клавиш.
+
+    Кнопки и горячие клавиши делают одно и то же: держать логику в одном
+    месте проще, чем повторять её для мыши и клавиатуры.
+    """
+
+    def __init__(self, assistant: "ChessAssistant"):
+        self.assistant = assistant
+        self.frozen: Optional[np.ndarray] = None
+        self.quit = False
+        self.saved_note = ""
+
+    def do(self, action: str, res: Optional[dict], disp: np.ndarray) -> None:
+        a = self.assistant
+        if action == "quit":
+            self.quit = True
+        elif action == "freeze" and res is not None:
+            self.frozen = res["annotated"].copy()
+            self.saved_note = "frame frozen"
+        elif action == "unfreeze":
+            self.frozen = None
+            self.saved_note = ""
+        elif action == "flip_turn":
+            a.tracker.default_turn = not a.tracker.default_turn
+            if a.tracker.last:
+                a.tracker.last.turn = a.tracker.default_turn
+            self.saved_note = "turn: " + ("white" if a.tracker.default_turn else "black")
+        elif action == "reset":
+            a.tracker.reset()
+            a.locator.reset()
+            self.saved_note = "history reset"
+        elif action == "save" and res is not None:
+            fn = f"hint_{time.strftime('%H%M%S')}.png"
+            cv2.imwrite(fn, disp)
+            self.saved_note = f"saved: {fn}"
+            print("Сохранено:", fn)
+
+    def active(self) -> dict:
+        return {"freeze": self.frozen is not None}
+
+
+def _show(frame: np.ndarray, args, preview_pos: Optional[Tuple[int, int]],
+          panel: Optional[ControlPanel] = None,
+          active: Optional[dict] = None, note: str = "") -> None:
+    """Показ кадра в окне превью (с уменьшением, если включено).
+
+    Если передана панель, под кадром появляется полоса с кнопками.
+    """
     if args.no_window:
         return
     disp = _fit_copy(frame, 520) if not args.full_preview else frame
-    cv2.imshow("chess-assist", disp)
+    if panel is not None:
+        panel.view_height = disp.shape[0]
+        disp = panel.stack(disp, active, note)
+    cv2.imshow(WINDOW_NAME, disp)
     if preview_pos is not None:
-        cv2.moveWindow("chess-assist", preview_pos[0], preview_pos[1])
+        cv2.moveWindow(WINDOW_NAME, preview_pos[0], preview_pos[1])
 
 
 def _keyboard_hint(frame: np.ndarray, text: str = "Board not found") -> np.ndarray:
@@ -719,7 +771,62 @@ def _keyboard_hint(frame: np.ndarray, text: str = "Board not found") -> np.ndarr
     return out
 
 
+#: что делают клавиши в окне подсказок (то же, что и кнопки панели)
+KEY_TO_ACTION = {
+    ord("f"): "freeze",
+    ord("u"): "unfreeze",
+    ord("s"): "save",
+    ord("r"): "reset",
+    ord("]"): "flip_turn",
+    ord("["): "flip_turn",
+    ord("q"): "quit",
+}
+
+_panel_action: Optional[str] = None
+
+
+def _panel_callback(event, x, y, flags, panel: ControlPanel) -> None:
+    """Клик мышью в окне подсказок: кнопка или пустое место."""
+    global _panel_action
+    if panel is None:
+        return
+    # клик ниже кадра — это клик по панели; выше кадра не интересует
+    in_panel, px, py = panel_mouse_to_canvas(event, x, y, panel.view_height)
+    if not in_panel and event != cv2.EVENT_MOUSEMOVE:
+        return
+    hit = panel.on_mouse(event, px, py if in_panel else -1)
+    if hit is not None:
+        _panel_action = hit
+
+
+def _take_panel_action(panel: Optional[ControlPanel]) -> Optional[str]:
+    global _panel_action
+    if _panel_action is None:
+        return None
+    action, _panel_action = _panel_action, None
+    return action
+
+
+def gui_available() -> bool:
+    """Умеет ли этот OpenCV открывать окна (не headless-сборка)."""
+    try:
+        info = cv2.getBuildInformation()
+    except Exception:
+        return True
+    for line in info.splitlines():
+        if "GUI:" in line:
+            return not line.split("GUI:", 1)[1].strip().lower().startswith("none")
+    return True
+
+
 def cmd_watch(args) -> int:
+    if not args.no_window and not gui_available():
+        print("[!] Этот OpenCV собран без окон (opencv-python-headless):\n"
+              "    окно подсказок и кнопки показать нельзя.\n"
+              "    Поставьте обычный пакет:  pip install opencv-python\n"
+              "    Пока работаю без окна — подсказки идут в консоль.\n",
+              file=sys.stderr)
+        args.no_window = True
     region = parse_region(args.region)
     templates = Path(args.templates) if args.templates else DEFAULT_TEMPLATES
     config = load_config()
@@ -770,17 +877,25 @@ def cmd_watch(args) -> int:
         rect = src.screen_rect
         preview_pos = place_beside(rect, (560, 560))
 
-    print("\nq/Esc — выход, f — заморозить, s — сохранить кадр, r — сброс.")
+    print("\nКнопки под кадром: Turn / Freeze / Resume / Reset / Save / Quit.")
+    print("Клавиши: q/Esc — выход, f — заморозить, s — сохранить кадр, r — сброс.")
     print(f"Играем за {'белых' if args.player == 'white' else 'чёрных'}. "
           f"Движок: {assistant.engine.name}.")
     method_reported = False
     last_print = 0.0
     last_attempt = 0.0
     last_miss_print = 0.0
-    frozen: Optional[np.ndarray] = None
     res = None
     misses = 0
+    last_disp: Optional[np.ndarray] = None
     worker = AnalysisWorker(assistant, arrow=not args.no_arrows)
+    # панель кнопок под кадром: те же действия, что и по клавишам
+    panel = None if (args.no_window or args.no_panel) else ControlPanel()
+    actions = WatchActions(assistant)
+    if panel is not None:
+        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+        cv2.setMouseCallback(WINDOW_NAME, _panel_callback, panel)
+    frozen = actions.frozen
     try:
         while True:
             try:
@@ -814,7 +929,13 @@ def cmd_watch(args) -> int:
                 time.sleep(0.5)
                 continue
 
-            # 1) забираем готовый результат фонового расчёта
+            # 1) клики по кнопкам панели (картинка для «сохранить» — прошлый кадр)
+            action = _take_panel_action(panel)
+            if action is not None:
+                actions.do(action, res, last_disp)
+                frozen = actions.frozen
+
+            # 2) забираем готовый результат фонового расчёта
             try:
                 fresh = worker.poll()
             except Exception as e:
@@ -827,7 +948,7 @@ def cmd_watch(args) -> int:
                 res = fresh
                 misses = 0
 
-            # 2) решаем, нужно ли вообще считать этот кадр
+            # 3) решаем, нужно ли вообще считать этот кадр
             now = time.time()
             if frozen is None and not worker.busy and now - last_attempt >= args.interval:
                 if res is not None and assistant.same_as_last(frame):
@@ -866,30 +987,19 @@ def cmd_watch(args) -> int:
                     break
                 continue
 
-            if not args.full_preview:
-                disp = _fit_copy(disp, 520)
-            cv2.imshow("chess-assist", disp)
-            if preview_pos is not None:
-                cv2.moveWindow("chess-assist", preview_pos[0], preview_pos[1])
-                preview_pos = None
+            last_disp = disp
+            _show(disp, args, preview_pos, panel=panel,
+                  active=actions.active(), note=actions.saved_note)
+            preview_pos = None
             key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
+            hotkey_actions = KEY_TO_ACTION.get(key)
+            if hotkey_actions is not None:
+                actions.do(hotkey_actions, res, disp)
+                frozen = actions.frozen
+                if panel is not None:
+                    panel.highlight(hotkey_actions, 0.25)
+            if key in (ord("q"), 27) or actions.quit:
                 break
-            if key == ord("f") and res is not None:
-                frozen = res["annotated"].copy()
-            if key == ord("u"):
-                frozen = None
-            if key == ord("s") and res is not None:
-                fn = f"hint_{time.strftime('%H%M%S')}.png"
-                cv2.imwrite(fn, disp)
-                print("Сохранено:", fn)
-            if key == ord("r"):
-                assistant.tracker.reset()
-                assistant.locator.reset()
-            if key in (ord("]"), ord("[")):
-                assistant.tracker.default_turn = not assistant.tracker.default_turn
-                if assistant.tracker.last:
-                    assistant.tracker.last.turn = assistant.tracker.default_turn
             if args.once and res is not None and frozen is None:
                 break
     except KeyboardInterrupt:
@@ -977,6 +1087,8 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--interval", type=float, default=0.3, help="пауза между кадрами, c")
     w.add_argument("--once", action="store_true", help="обработать один кадр")
     w.add_argument("--no-window", action="store_true", help="без окна превью (только консоль)")
+    w.add_argument("--no-panel", action="store_true",
+                   help="без панели кнопок под кадром (управление только клавишами)")
     w.add_argument("--capture", default="auto", choices=["auto", "window", "screen"],
                    help="auto — снимать содержимое окна, если ОС отдаёт его; "
                         "screen — копия области экрана")

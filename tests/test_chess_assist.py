@@ -519,6 +519,75 @@ class TestResponsiveness(unittest.TestCase):
         a.close()
 
 
+class TestControlPanel(unittest.TestCase):
+    """Кнопки под кадром: раскладка, клики и действия."""
+
+    def test_buttons_fit_the_frame_width(self):
+        from chess_assist.panel import ControlPanel
+        panel = ControlPanel()
+        for width in (300, 520, 900):
+            panel.reshape(width)
+            last = panel.buttons[-1]
+            self.assertLessEqual(last.x + last.w, width)
+            self.assertGreater(last.w, 24)
+            for b in panel.buttons:            # кнопки не наезжают друг на друга
+                self.assertGreaterEqual(b.x, 0)
+        self.assertEqual(panel.stack(np.zeros((100, 520, 3), np.uint8)).shape[0],
+                         100 + panel.height)
+
+    def test_click_on_button_returns_action(self):
+        from chess_assist.panel import ControlPanel
+        panel = ControlPanel()
+        panel.reshape(560)
+        y = panel.height // 2
+        for b in panel.buttons:
+            x = b.x + b.w // 2
+            self.assertEqual(panel.on_mouse(cv2.EVENT_LBUTTONDOWN, x, y), b.key)
+        self.assertIsNone(panel.on_mouse(cv2.EVENT_LBUTTONDOWN, 560 - 2, 2))
+
+    def test_click_below_frame_goes_to_panel(self):
+        from chess_assist.panel import mouse_to_canvas
+        in_panel, _, y = mouse_to_canvas(cv2.EVENT_LBUTTONDOWN, 10, 410, 400)
+        self.assertTrue(in_panel)
+        self.assertEqual(y, 10)
+        in_panel, _, y = mouse_to_canvas(cv2.EVENT_LBUTTONDOWN, 10, 100, 400)
+        self.assertFalse(in_panel)
+        self.assertEqual(y, 100)
+
+    def test_every_button_has_a_job(self):
+        """Кнопка панели и клавиша делают одно и то же действие."""
+        from chess_assist.cli import KEY_TO_ACTION
+        from chess_assist.panel import DEFAULT_BUTTONS
+        keys = {b.key for b in DEFAULT_BUTTONS}
+        self.assertEqual(keys, {"flip_turn", "freeze", "unfreeze", "reset",
+                                "save", "quit"})
+        self.assertEqual(set(KEY_TO_ACTION.values()), keys)
+
+    def test_actions_change_state(self):
+        from chess_assist.cli import ChessAssistant, WatchActions
+        a = ChessAssistant(engine="builtin", depth=2, movetime=0.2)
+        act = WatchActions(a)
+        board = chess.Board()
+        frame = put_on_desktop(render_position(TEMPLATES, board), seed=0)
+        res = a.step(frame)
+        self.assertIsNotNone(res)
+        disp = res["annotated"]
+        start_turn = a.tracker.default_turn
+        act.do("flip_turn", res, disp)
+        self.assertNotEqual(a.tracker.default_turn, start_turn)   # очередь сменилась
+        self.assertIn("white" if a.tracker.default_turn else "black", act.saved_note)
+        act.do("freeze", res, disp)
+        self.assertIsNotNone(act.frozen)
+        self.assertTrue(act.active()["freeze"])
+        act.do("unfreeze", res, disp)
+        self.assertIsNone(act.frozen)
+        act.do("reset", res, disp)
+        self.assertEqual(a.tracker.history, [])
+        act.do("quit", res, disp)
+        self.assertTrue(act.quit)
+        a.close()
+
+
 class TestWindowPicking(unittest.TestCase):
     """Логика выбора окна: без Windows проверяем разбор списка и заголовков."""
 
