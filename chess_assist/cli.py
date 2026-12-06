@@ -42,7 +42,7 @@ from .positions import Snapshot, TurnTracker
 from .vision import (BoardLocator, BoardView, build_view, find_board,
                      quad_from_box)
 from .window import (IS_WINDOWS, WindowInfo, WindowSource, find_window,
-                     list_windows, pick_window, place_beside)
+                     fit_preview, list_windows, pick_window, place_beside)
 
 DEFAULT_TEMPLATES = Path(__file__).with_name("templates") / "classic"
 
@@ -393,7 +393,8 @@ def save_config(data: dict) -> None:
 
 
 def open_window_source(title: Optional[str], interactive: bool = True,
-                       saved: Optional[dict] = None) -> Tuple[Optional[Source], Optional[WindowInfo]]:
+                       saved: Optional[dict] = None,
+                       capture_mode: str = "auto") -> Tuple[Optional[Source], Optional[WindowInfo]]:
     """Подбирает окно с игрой: по сохранённому выбору, по заголовку или спрашивает."""
     if not IS_WINDOWS:
         print("Выбор окна доступен только на Windows. "
@@ -420,7 +421,7 @@ def open_window_source(title: Optional[str], interactive: bool = True,
         return None, None
 
     print(f"Следим за окном: {chosen}")
-    return WindowSource(chosen), chosen
+    return WindowSource(chosen, capture_mode=capture_mode), chosen
 
 
 def check_frame(src: "WindowSource") -> None:
@@ -481,6 +482,28 @@ def cmd_attach(args) -> int:
     return 0
 
 
+def _fit_copy(frame: np.ndarray, max_side: int) -> np.ndarray:
+    """Уменьшенная копия кадра для компактного окна превью."""
+    h, w = frame.shape[:2]
+    scale = max_side / max(h, w)
+    if scale >= 1.0:
+        return frame
+    return cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+
+MISS_TEXT = "Доска не найдена — видно ли её наполовину?"
+
+
+def _show(frame: np.ndarray, args, preview_pos: Optional[Tuple[int, int]]) -> None:
+    """Показ кадра в окне превью (с уменьшением, если включено)."""
+    if args.no_window:
+        return
+    disp = _fit_copy(frame, 520) if not args.full_preview else frame
+    cv2.imshow("chess-assist", disp)
+    if preview_pos is not None:
+        cv2.moveWindow("chess-assist", preview_pos[0], preview_pos[1])
+
+
 def _keyboard_hint(frame: np.ndarray, text: str = "Board not found") -> np.ndarray:
     out = frame.copy()
     cv2.putText(out, text, (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
@@ -506,14 +529,14 @@ def cmd_watch(args) -> int:
         else:
             win = find_window(config["window_title"]) if config.get("window_title") else None
         if win is not None:
-            window, src = win, WindowSource(win)
+            window, src = win, WindowSource(win, capture_mode=args.capture)
             print(f"Окно: {window}")
         else:
             if args.title and not args.interactive:
                 print(f"Окно «{args.title}» не найдено.", file=sys.stderr)
                 return 2
             src, window = open_window_source(args.title, interactive=args.interactive,
-                                             saved=config)
+                                             saved=config, capture_mode=args.capture)
             if src is None:
                 print("Окно не выбрано — выход.", file=sys.stderr)
                 return 2
@@ -531,22 +554,35 @@ def cmd_watch(args) -> int:
     assistant = ChessAssistant(templates=templates, engine=args.engine, depth=args.depth,
                                movetime=args.movetime, player=args.player, flip=args.flip)
 
-    # превью ставим рядом с окном игры, чтобы не закрывать доску
+    # превью делаем компактным и ставим рядом с окном игры
+    preview_size: Optional[Tuple[int, int]] = None
     preview_pos: Optional[Tuple[int, int]] = None
     if window is not None and hasattr(src, "screen_rect") and src.screen_rect:
         rect = src.screen_rect
-        preview_pos = place_beside(rect, (rect[2], rect[3] + 40))
+        preview_pos = place_beside(rect, (560, 560))
 
     print("\nq/Esc — выход, f — заморозить, s — сохранить кадр, r — сброс.")
     print(f"Играем за {'белых' if args.player == 'white' else 'чёрных'}. "
           f"Движок: {assistant.engine.name}.")
+    method_reported = False
     last_print = 0.0
+    last_attempt = 0.0
+    last_miss_print = 0.0
     frozen: Optional[np.ndarray] = None
     res = None
     misses = 0
     try:
         while True:
             frame = frozen if frozen is not None else src.grab()
+            if not method_reported:
+                method_reported = True
+                method = getattr(src, "last_method", "")
+                if method == "window":
+                    print("Кадры берутся из содержимого окна — наши окна "
+                          "могут висеть поверх игры.")
+                elif method == "screen":
+                    print("Кадры берутся с области экрана: не перекрывайте "
+                          "окно игры другими окнами.")
             if frame is None:
                 if frozen is not None:
                     break
@@ -559,10 +595,27 @@ def cmd_watch(args) -> int:
                 print("Окно свёрнуто или недоступно — жду...", end="\r")
                 time.sleep(0.5)
                 continue
+            now = time.time()
+            if res is None and now - last_attempt < 0.7:
+                # не ищем доску на каждом кадре: это дорого, а окно обычно
+                # не двигается чаще пары раз в секунду
+                disp = _keyboard_hint(frame, MISS_TEXT)
+                _show(disp, args, preview_pos)
+                preview_pos = None
+                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    break
+                continue
+            last_attempt = now
             res = assistant.step(frame, arrow=not args.no_arrows)
             if res is None:
-                disp = _keyboard_hint(frame, "Доска не найдена — видно ли её целиком?")
+                disp = _keyboard_hint(frame, MISS_TEXT)
                 misses += 1
+                # совет печатаем редко, иначе консоль «заливается» красным
+                if time.time() - last_miss_print > 8.0:
+                    print("Доска не найдена. Проверьте: окно игры не перекрыто, "
+                          "доска видна хотя бы наполовину. Пункт 3 меню — выбрать окно.",
+                          file=sys.stderr)
+                    last_miss_print = time.time()
             else:
                 disp = res["annotated"]
                 misses = 0
@@ -579,6 +632,8 @@ def cmd_watch(args) -> int:
                     break
                 continue
 
+            if not args.full_preview:
+                disp = _fit_copy(disp, 520)
             cv2.imshow("chess-assist", disp)
             if preview_pos is not None:
                 cv2.moveWindow("chess-assist", preview_pos[0], preview_pos[1])
@@ -685,6 +740,11 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--interval", type=float, default=0.3, help="пауза между кадрами, c")
     w.add_argument("--once", action="store_true", help="обработать один кадр")
     w.add_argument("--no-window", action="store_true", help="без окна превью (только консоль)")
+    w.add_argument("--capture", default="auto", choices=["auto", "window", "screen"],
+                   help="auto — снимать содержимое окна, если ОС отдаёт его; "
+                        "screen — копия области экрана")
+    w.add_argument("--full-preview", action="store_true",
+                   help="показывать превью в полный размер окна игры")
     common(w, default_player=None)
     w.set_defaults(func=cmd_watch)
 

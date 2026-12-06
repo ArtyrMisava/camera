@@ -69,6 +69,49 @@ class TestBoardDetection(unittest.TestCase):
         self.assertIsNotNone(second)
         np.testing.assert_allclose(first.quad, second.quad, atol=1e-3)
 
+    def test_board_occupies_part_of_the_screen(self):
+        """Доска — лишь часть окна браузера (не на весь экран)."""
+        board = chess.Board()
+        for san in ("e4", "c5", "Nf3", "d6"):
+            board.push_san(san)
+        small = cv2.resize(render_position(TEMPLATES, board, theme=1), (522, 522))
+        page = np.full((1030, 1624, 3), 245, np.uint8)
+        # панель браузера и заголовок, как у настоящего окна
+        page[:70] = (40, 44, 48)
+        page[70:100] = (232, 232, 232)
+        x, y = 340, 330
+        page[y:y + 522, x:x + 522] = small
+
+        view = find_board(page)
+        self.assertIsNotNone(view)
+        found = view.quad.astype(int)
+        self.assertLess(abs(found[:, 0].min() - x), 20)
+        self.assertLess(abs(found[:, 1].min() - y), 20)
+        self.assertLess(abs(found[:, 0].max() - (x + 522)), 20)
+        self.assertLess(abs(found[:, 1].max() - (y + 522)), 20)
+        reading = read_board(view, PieceClassifier(TEMPLATES))
+        self.assertEqual(reading.fen.split()[0], board.board_fen())
+
+    def test_board_partly_covered_by_our_console(self):
+        """Низ доски закрыт консолью — доска всё равно находится."""
+        board = chess.Board()
+        for san in ("e4", "c5", "Nf3", "d6"):
+            board.push_san(san)
+        small = cv2.resize(render_position(TEMPLATES, board, theme=1), (522, 522))
+        page = np.full((1030, 1624, 3), 245, np.uint8)
+        x, y = 340, 330
+        page[y:y + 522, x:x + 522] = small
+        # тёмное окно консоли поверх нижней трети доски
+        page[y + 350:, 200:1500] = (32, 32, 32)
+
+        view = find_board(page)
+        self.assertIsNotNone(view, "доска видна наполовину — её надо найти")
+        found = view.quad.astype(int)
+        self.assertLess(abs(found[:, 0].min() - x), 24)
+        self.assertLess(abs(found[:, 1].min() - y), 24)
+        self.assertLess(abs(found[:, 0].max() - (x + 522)), 24)
+        self.assertLess(abs(found[:, 1].max() - (y + 522)), 24)
+
     def test_no_board_on_plain_image(self):
         img = np.full((300, 300, 3), 128, np.uint8)
         self.assertIsNone(find_board(img))

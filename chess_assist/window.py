@@ -162,10 +162,67 @@ def pick_window(windows: Optional[List[WindowInfo]] = None,
         print("Не понял. Введите номер из списка или часть заголовка окна.")
 
 
+def _capture_printwindow(hwnd: int, w: int, h: int) -> Optional[np.ndarray]:
+    """Снимок содержимого окна, даже если его перекрыли другие окна.
+
+    PrintWindow с флагом PW_RENDERFULLCONTENT (2) просит Windows отрисовать
+    окно в наш буфер; для Chrome/Edge/Firefox и большинства игр это работает.
+    Возвращает BGR-кадр или None, если способ не сработал.
+    """
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    hwnd_dc = user32.GetWindowDC(hwnd)
+    if not hwnd_dc:
+        return None
+    mfc_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+    bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
+    old = gdi32.SelectObject(mfc_dc, bmp)
+    ok = user32.PrintWindow(hwnd, mfc_dc, 2)
+    buf = ctypes.create_string_buffer(w * h * 4)
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
+                    ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                    ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                    ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
+                    ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32),
+                    ("biClrImportant", ctypes.c_uint32)]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", ctypes.c_uint32 * 3)]
+
+    info = BITMAPINFO()
+    info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    info.bmiHeader.biWidth = w
+    info.bmiHeader.biHeight = -h            # сверху вниз
+    info.bmiHeader.biPlanes = 1
+    info.bmiHeader.biBitCount = 32
+    info.bmiHeader.biCompression = 0        # BI_RGB
+    lines = gdi32.GetDIBits(mfc_dc, bmp, 0, h, buf, ctypes.byref(info), 0)
+
+    gdi32.SelectObject(mfc_dc, old)
+    gdi32.DeleteObject(bmp)
+    gdi32.DeleteDC(mfc_dc)
+    user32.ReleaseDC(hwnd, hwnd_dc)
+    if not ok or lines == 0:
+        return None
+    img = np.frombuffer(buf.raw, np.uint8).reshape(h, w, 4)
+    return np.ascontiguousarray(img[:, :, :3])
+
+
+def _looks_blank(img: np.ndarray) -> bool:
+    """Пустой (чёрный/одноцветный) кадр — значит захват содержимого не удался."""
+    if img is None or img.size == 0:
+        return True
+    small = img[::4, ::4]
+    return float(np.percentile(small, 99) - np.percentile(small, 1)) < 8
+
+
 class WindowSource:
     """Источник кадров: клиентская область выбранного окна."""
 
-    def __init__(self, window: WindowInfo, interval_report: float = 5.0):
+    def __init__(self, window: WindowInfo, capture_mode: str = "auto",
+                 interval_report: float = 5.0):
         if not IS_WINDOWS:
             raise RuntimeError("Захват окна поддерживается только на Windows. "
                                "Используйте --region X,Y,W,H или --source screen.")
@@ -175,6 +232,8 @@ class WindowSource:
         self._last_rect: Optional[Tuple[int, int, int, int]] = None
         self._last_report = 0.0
         self._interval_report = interval_report
+        self.capture_mode = capture_mode          # auto | window | screen
+        self.last_method = "-"
 
     # -- геометрия ---------------------------------------------------
     def _rect(self) -> Optional[Tuple[int, int, int, int]]:
@@ -206,9 +265,23 @@ class WindowSource:
         if rect is None:
             return None
         x, y, w, h = rect
+
+        # 1) сначала пробуем снять само окно: тогда наши окна подсказок и
+        #    консоль могут спокойно висеть поверх игры
+        if self.capture_mode in ("auto", "window"):
+            img = _capture_printwindow(self.window.hwnd, w, h)
+            if img is not None and not _looks_blank(img):
+                self.last_method = "window"
+                return img
+            if self.capture_mode == "window":
+                self.last_method = "window (пусто)"
+                return img
+
+        # 2) иначе — копия области экрана (наши окна не должны её перекрывать)
         shot = self._mss.grab({"left": x, "top": y, "width": w, "height": h})
-        img = np.asarray(shot, dtype=np.uint8)[:, :, :3]
-        return np.ascontiguousarray(img)
+        img = np.ascontiguousarray(np.asarray(shot, dtype=np.uint8)[:, :, :3])
+        self.last_method = "screen"
+        return img
 
     def close(self) -> None:
         try:
@@ -228,8 +301,15 @@ def screen_size() -> Tuple[int, int]:
         return 1920, 1080
 
 
+def fit_preview(size: tuple, max_side: int = 560) -> tuple:
+    """Уменьшает окно превью, чтобы оно не закрывало игру целиком."""
+    w, h = size
+    scale = min(1.0, max_side / max(w, h))
+    return int(w * scale), int(h * scale)
+
+
 def place_beside(target: Tuple[int, int, int, int], size: Tuple[int, int],
-                 margin: int = 24) -> Tuple[int, int]:
+                 margin: int = 16) -> Tuple[int, int]:
     """Координаты для окна превью, чтобы оно не перекрывало окно игры."""
     tx, ty, tw, th = target
     pw, ph = size

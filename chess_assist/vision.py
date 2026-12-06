@@ -158,69 +158,99 @@ def cut_quality(board: np.ndarray) -> float:
     return float(np.clip(1.0 - max(0.0, med - 0.22) / 0.30, 0.0, 1.0))
 
 
-def grid_consistency(board: np.ndarray) -> float:
+def grid_consistency(board: np.ndarray, rows: Optional[np.ndarray] = None) -> float:
     """Проверка, что границы клеток лежат на границах полей.
 
     На настоящих границах полей перепад яркости есть почти всегда, а если
-    нарезка сдвинута на полклетки, «граница» проходит по середине поля.
+    нарезка сдвинута, «граница» проходит по середине поля. Считается только
+    по видимым строкам: перекрытый кусок доски не должен портить оценку.
     """
     n = board.shape[0]
+    b = n // 8
     gray = cv2.cvtColor(board, cv2.COLOR_BGR2GRAY).astype(np.float32)
     step = max(2, n // 64)
-    col_e = np.abs(np.diff(gray, axis=1))[n // 8: -n // 8].mean(axis=0)
-    row_e = np.abs(np.diff(gray, axis=0))[:, n // 8: -n // 8].mean(axis=1)
-    lines = [int(round((i + 1) * n / 8)) for i in range(7)]
-    off = int(round(n / 16))
+    col_e = np.abs(np.diff(gray, axis=1))
+    row_e = np.abs(np.diff(gray, axis=0))
+    if rows is None or int(np.sum(rows)) < 2:
+        rows = np.ones(8, bool)
+    rows = np.asarray(rows, bool)
+    rsel = np.concatenate([np.arange(r * b, (r + 1) * b) for r in range(8) if rows[r]])
+    col_e = col_e[rsel].mean(axis=0)
 
     def at(arr, pos):
         pos = min(max(pos, 0), len(arr) - 1)
         lo, hi = max(pos - step, 0), min(pos + step + 1, len(arr))
         return float(arr[lo:hi].max())
 
-    base = float(np.mean(col_e) + np.mean(row_e)) + 1e-6
-    on = max(min(at(col_e, p) for p in lines), min(at(row_e, p) for p in lines))
-    inside = max(at(col_e, p + off) for p in lines[:-1])
+    lines = [c * b for c in range(1, 8)]
+    # достаточно вертикальных границ: они есть внутри каждой видимой строки
+    if float(np.mean(col_e)) < 1e-6:
+        return 0.6
+    base = float(np.mean(col_e)) + 1e-6
+    on = min(at(col_e, p) for p in lines)
+    off = max(1, b // 2)
+    inside = max(at(col_e, p + off) for p in lines)
     return float(np.clip(0.55 + 0.45 * (on - inside) / (base * 0.5), 0.0, 1.0))
+
+
+def _visible_rows(means: np.ndarray) -> np.ndarray:
+    """Строки доски, где реально видно чередование полей."""
+    lum = means @ np.array([0.114, 0.587, 0.299], np.float32)
+    grid = lum.reshape(8, 8)
+    return grid.std(axis=1) > 8.0
 
 
 def checkerboard_score(board: np.ndarray) -> float:
     """Оценивает, правда ли на картинке ШАХМАТНАЯ доска 8x8, верно нарезанная.
 
-    Доска узнаётся с точностью до клетки: нижняя левая клетка кадра всегда
-    тёмная (a1, если белые внизу; h8, если доска перевёрнута — цвет тот же),
-    поэтому сдвиг на полклетки даёт заметно худшую оценку. Без этой привязки
-    фигуры читались бы со сдвигом.
+    Главный признак — соседние клетки различаются по цвету: на настоящей
+    доске это выполняется всегда, а при сдвинутой нарезке клетка попадает на
+    два поля и «соседи» сливаются. Признак не зависит от темы оформления и
+    подсветки ходов, поэтому работает на разных сайтах.
+
+    Считается по видимой части: если низ доски закрыт другим окном
+    (консолью, панелью), верхняя часть всё равно уверенно узнаётся.
     """
     corners = _cell_corner_colors(board)
     means = corners.reshape(-1, 4, 3).mean(axis=1)
     if means.std() < 2.0:
         return 0.0
 
-    dev = np.median(np.linalg.norm(corners.reshape(-1, 4, 3) - means[:, None, :], axis=2), axis=1)
-    if np.median(dev) > 14:
+    rows = _visible_rows(means)
+    if rows.sum() < 2:
         return 0.0
-    weights = np.clip(1.0 - dev / 45.0, 0.0, 1.0) ** 2
-    consistency = float(np.sum(weights) / len(weights))
+    grid = means.reshape(8, 8, 3)
+    lum = means @ np.array([0.114, 0.587, 0.299], np.float32)
+    lum = lum.reshape(8, 8)
 
-    data = np.float32(means)
-    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.2)
-    _, labels, centers = cv2.kmeans(data, 2, None, crit, 4, cv2.KMEANS_PP_CENTERS)
-    labels = labels.ravel()
-    if min(np.bincount(labels, minlength=2)) < 20:
+    # контраст между соседними клетками, только в видимых строках
+    pairs = []
+    for r in range(8):
+        if not rows[r]:
+            continue
+        for c in range(7):
+            if abs(lum[r, c] - lum[r, c + 1]) > 6.0:
+                pairs.append((grid[r, c], grid[r, c + 1]))
+    for r in range(7):
+        if not (rows[r] and rows[r + 1]):
+            continue
+        for c in range(8):
+            if abs(lum[r, c] - lum[r + 1, c]) > 6.0:
+                pairs.append((grid[r, c], grid[r + 1, c]))
+    if len(pairs) < 8:
         return 0.0
-    sep = float(np.linalg.norm(centers[0] - centers[1]))
-    if sep < 10:
-        return 0.0
-    spread = float(np.mean(np.min(
-        [np.linalg.norm(data - centers[0], axis=1),
-         np.linalg.norm(data - centers[1], axis=1)], axis=0)))
-    purity = float(np.clip(1.0 - spread / (sep * 0.45), 0.0, 1.0))
+    dists = np.array([np.linalg.norm(a - b) for a, b in pairs], np.float32)
+    contrast = float(np.clip((np.median(dists) - 12.0) / 45.0, 0.0, 1.0))
 
-    dark_label = int(np.argmin(centers.mean(axis=1)))
-    is_dark = labels == dark_label
-    expected_dark = np.array([(r + c) % 2 == 1 for r in range(8) for c in range(8)])
-    agree = float(np.mean(is_dark == expected_dark))
-    return float(agree * (0.55 * consistency + 0.45 * purity) * grid_consistency(board))
+    # насколько ровно нарезаны клетки: углы клетки одного цвета
+    dev = np.median(np.linalg.norm(corners.reshape(-1, 4, 3) - means[:, None, :], axis=2),
+                    axis=1).reshape(8, 8)
+    dev_v = np.concatenate([dev[rows].ravel()]) if rows.any() else dev.ravel()
+    consistency = float(np.mean(np.clip(1.0 - dev_v / 60.0, 0.0, 1.0) ** 2))
+
+    coverage = 0.7 + 0.3 * float(rows.mean())     # видно мало — доверия меньше
+    return float(contrast * (0.6 * consistency + 0.4) * coverage
+                 * grid_consistency(board, rows))
 
 
 def alignment_score(board: np.ndarray) -> float:
@@ -279,6 +309,175 @@ def _candidate_quads(img: np.ndarray, max_colors: int = 10) -> Iterable[np.ndarr
                 yield _order_quad(cv2.boxPoints(rect))
 
 
+def _separate_color_regions(img: np.ndarray) -> np.ndarray:
+    """Метки «кто это по цвету» для каждого пикселя.
+
+    Каждый пиксель отношу к ближайшему из доминирующих цветов кадра. Клетки
+    доски — это отдельные квадратные области одного цвета; такая метка не
+    зависит от точного оттенка (сглаживание при пересчёте), поэтому клетки
+    не слипаются и их легко перечислить.
+    """
+    h, w = img.shape[:2]
+    total = float(h * w)
+    q = (img // 12) * 12
+    colors, counts = np.unique(q.reshape(-1, 3), axis=0, return_counts=True)
+    order = np.argsort(-counts)
+    palette: List[np.ndarray] = []
+    for i in order:
+        if counts[i] < 0.005 * total:
+            break
+        color = colors[i].astype(np.float32)
+        if any(np.linalg.norm(color - p) < 20 for p in palette):
+            continue
+        palette.append(color)
+        if len(palette) >= 8:
+            break
+    if len(palette) < 2:
+        return np.zeros((h, w, 2), np.int32), np.zeros((0, 3), np.float32)
+    flat = img.reshape(-1, 3)
+    nearest = np.zeros(len(flat), np.int32)
+    best = np.full(len(flat), np.inf, np.float32)
+    for i, color in enumerate(palette):
+        d = np.linalg.norm(flat - color, axis=1)
+        closer = d < best
+        best[closer] = d[closer]
+        nearest[closer] = i
+    return (np.stack([nearest.reshape(h, w),
+                      best.reshape((h, w)).astype(np.int32)], axis=-1),
+            np.array(palette, np.float32))
+
+
+def _cluster_positions(values: List[float], tol: float) -> List[float]:
+    """Склеивает близкие координаты в одну (центры клеток одной линии)."""
+    if not values:
+        return []
+    out: List[List[float]] = []
+    for v in sorted(values):
+        if out and abs(v - out[-1][-1]) <= tol:
+            out[-1].append(v)
+        else:
+            out.append([v])
+    return [float(np.mean(g)) for g in out]
+
+
+def _edge_profiles(img: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Сила вертикальных и горизонтальных перепадов по кадру (края доски)."""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    col = np.abs(np.diff(gray, axis=1)).mean(axis=0)
+    row = np.abs(np.diff(gray, axis=0)).mean(axis=1)
+    return col, row
+
+
+def _edge_strength(profile: np.ndarray, pos: float, win: int = 3) -> float:
+    if len(profile) == 0:
+        return 0.0
+    lo = max(int(round(pos)) - win, 0)
+    hi = min(int(round(pos)) + win + 1, len(profile))
+    if hi <= lo:
+        return 0.0
+    return float(profile[lo:hi].max())
+
+
+def _grid_candidates(img: np.ndarray, max_colors: int = 8,
+                     max_per_axis: int = 8) -> List[np.ndarray]:
+    """Кандидаты на доску по «сетке из отдельных клеток».
+
+    Клетки одного цвета — отдельные квадраты одинакового размера, стоящие
+    через одну клетку доски. По расстоянию между ними точно известен размер
+    клетки, а положение доски восстанавливается с точностью до одной клетки.
+
+    Работает, когда доска занимает лишь часть экрана и даже когда её часть
+    закрыта другим окном: хватает нескольких видимых клеток.
+    """
+    h, w = img.shape[:2]
+    total = float(h * w)
+    labels, palette = _separate_color_regions(img)
+    nearest = labels[:, :, 0]
+    result: List[np.ndarray] = []
+    col_prof, row_prof = _edge_profiles(img)
+
+    for color_id in range(min(len(palette), max_colors)):
+        mask = (nearest == color_id).astype(np.uint8)
+        if mask.sum() < 0.002 * total:
+            continue
+        # эрозия: после масштабирования клетки одного цвета смыкаются общим
+        # угловым пикселем и без неё слипаются в одно пятно
+        mask = cv2.erode(mask, np.ones((3, 3), np.uint8))
+        n, _comp, stats, _centroids = cv2.connectedComponentsWithStats(mask, 4)
+        cells = []
+        for k in range(1, n):
+            x, y, cw, ch, area = stats[k]
+            if area < 0.00005 * total:
+                continue
+            if cw < 8 or ch < 8:
+                continue
+            if not 0.8 <= cw / ch <= 1.25:
+                continue
+            # клетка не должна быть сцеплена с соседкой сверху/снизу
+            m = max(2, cw // 6)
+            above = nearest[max(y - 2, 1):max(y - 1, 2), x + m:x + cw - m]
+            below = nearest[y + ch + 1:y + ch + 2, x + m:x + cw - m]
+            if color_id in above or color_id in below:
+                continue
+            cells.append((x + cw / 2.0, y + ch / 2.0, float(max(cw, ch))))
+        if len(cells) < 3:
+            continue
+
+        side = float(np.median([c[2] for c in cells]))
+        cells = [c for c in cells if abs(c[2] - side) <= 0.3 * side]
+        if len(cells) < 3:
+            continue
+
+        xs = _cluster_positions([c[0] for c in cells], side * 0.45)
+        ys = _cluster_positions([c[1] for c in cells], side * 0.45)
+        if not xs:
+            continue
+
+        # шаг между клетками одного цвета — ровно две клетки доски
+        dx = float(np.median(np.diff(xs))) if len(xs) > 1 else 0.0
+        dy = float(np.median(np.diff(ys))) if len(ys) > 1 else 0.0
+        pitches = []
+        if dx and 0.75 <= dx / side <= 1.4:
+            pitches.append(dx)
+        elif dx and 1.7 <= dx / side <= 2.5:
+            pitches.append(dx / 2.0)
+        if dy and 0.75 <= dy / side <= 1.4:
+            pitches.append(dy)
+        elif dy and 1.7 <= dy / side <= 2.5:
+            pitches.append(dy / 2.0)
+        # эрозия убирает по пикселю с каждой стороны — добавляем их обратно
+        pitch = float(np.median(pitches)) if pitches else side + 2.0
+        if pitch < 6:
+            continue
+        size = 8 * pitch
+
+        # возможные положения доски: видимая клетка может быть любой из восьми
+        xs0 = [xs[0] - pitch / 2.0 - j * pitch for j in range(8)]
+        ys0 = [ys[0] - pitch / 2.0 - j * pitch for j in range(8)] if ys else [0.0]
+        xs0 = [x for x in xs0 if -pitch * 0.5 <= x and x + size <= w + pitch * 0.5]
+        ys0 = [y for y in ys0 if -pitch * 0.5 <= y and y + size <= h + pitch * 0.5]
+        if not xs0 or not ys0:
+            continue
+
+        def rank(vals, prof, is_x):
+            scored = []
+            for v in vals:
+                end = v + (size if is_x else size)
+                s = _edge_strength(prof, v) + _edge_strength(prof, end)
+                scored.append((-s, v))
+            scored.sort()
+            return [v for _, v in scored[:max_per_axis]]
+
+        for x0 in rank(xs0, col_prof, True):
+            for y0 in rank(ys0, row_prof, False):
+                quad = np.array([[x0, y0], [x0 + size, y0],
+                                 [x0 + size, y0 + size], [x0, y0 + size]], np.float32)
+                if _quad_area(quad) < 0.02 * total:
+                    continue
+                result.append(quad)
+    return result
+
+
 def refine_quad(img: np.ndarray, quad: np.ndarray, size: int = BOARD_PX,
                 steps: Sequence[float] = (6.0, 3.0, 1.5),
                 score_fn=None) -> Tuple[np.ndarray, float]:
@@ -325,7 +524,7 @@ def align_on_grid(img: np.ndarray, quad: np.ndarray, score: float = 0.0,
 class _SmallScorer:
     """Быстрая оценка выравнивания по уменьшенному кадру (для перебора кандидатов)."""
 
-    def __init__(self, small: np.ndarray, scale: float, size: int = BOARD_PX // 2):
+    def __init__(self, small: np.ndarray, scale: float, size: int = BOARD_PX // 4):
         self.small = small
         self.scale = scale
         self.size = size
@@ -348,7 +547,129 @@ def _grid_variants(quad: np.ndarray) -> List[np.ndarray]:
     return out
 
 
-def find_board(img: np.ndarray, min_score: float = 0.5) -> Optional[BoardView]:
+def border_contrast(img: np.ndarray, quad: np.ndarray) -> np.ndarray:
+    """Перепад «внутри клетки → сразу за краем» для каждой из четырёх сторон.
+
+    У настоящей доски за краем идёт фон страницы или панель, и перепад есть
+    почти всегда. Если край «проходит по середине доски», по обе стороны
+    будут одинаковые поля и перепад близок к нулю. Это помогает достроить
+    доску, когда её низ закрыт другим окном.
+    """
+    q = np.asarray(quad, np.float32)
+    h, w = img.shape[:2]
+    center = q.mean(axis=0)
+    result = np.zeros(4, np.float32)
+    for i in range(4):
+        a, b = q[i], q[(i + 1) % 4]
+        direction = b - a
+        length = float(np.linalg.norm(direction))
+        if length < 4.0:
+            continue
+        direction = direction / length
+        normal = np.array([-direction[1], direction[0]], np.float32)
+        mid = (a + b) / 2.0
+        if np.dot(mid + normal * 10.0 - center, normal) < 0:
+            normal = -normal
+        ts = np.linspace(0.15, 0.85, 24, dtype=np.float32)
+        pts = a[None, :] + (b - a)[None, :] * ts[:, None]
+        pa = pts - normal[None, :] * 6.0
+        pb = pts + normal[None, :] * 10.0
+        ok = ((pa[:, 0] >= 0) & (pa[:, 0] < w) & (pa[:, 1] >= 0) & (pa[:, 1] < h) &
+              (pb[:, 0] >= 0) & (pb[:, 0] < w) & (pb[:, 1] >= 0) & (pb[:, 1] < h))
+        if ok.sum() < 10:
+            continue
+        ia = img[pa[ok][:, 1].astype(np.int32), pa[ok][:, 0].astype(np.int32)].astype(np.float32)
+        ib = img[pb[ok][:, 1].astype(np.int32), pb[ok][:, 0].astype(np.int32)].astype(np.float32)
+        diff = np.linalg.norm(np.median(ia, axis=0) - np.median(ib, axis=0))
+        result[i] = float(min(diff, 120.0))
+    return result
+
+
+def support_score(img: np.ndarray, quad: np.ndarray) -> float:
+    """Сколько сторон четырёхугольника совпадают с настоящими краями доски."""
+    return float(np.sum(border_contrast(img, quad) >= 60.0))
+
+
+def _border_preferred(img: np.ndarray, quads, max_count: int = 6):
+    """Из кандидатов выбирает те, что согласуются с краями на кадре.
+
+    Возвращает исходный список, если ни один кандидат не похож на доску с
+    видимыми краями: тогда решает обычная оценка чередования.
+    """
+    scored = []
+    for quad in quads:
+        support = support_score(img, quad)
+        if support >= 2.0:
+            height = float(np.linalg.norm(quad[3] - quad[0]))
+            width = float(np.linalg.norm(quad[1] - quad[0]))
+            square = min(height, width) / max(height, width, 1e-6)
+            # настоящая доска — квадрат; вытянутый четырёхугольник отбрасываем
+            if square < 0.85:
+                continue
+            val = support * 2.0 + 0.3 * alignment_score(warp_board(img, quad)) + square
+            scored.append((val, quad))
+    if not scored:
+        return quads, False
+    scored.sort(key=lambda t: -t[0])
+    # Каждая доска в кадре даёт группу почти одинаковых кандидатов. Берём те
+    # группы, где края настоящие: перекрытая доска узнаётся именно так.
+    groups: List[Tuple[float, List[np.ndarray]]] = []
+    for val, quad in scored:
+        for gval, group in groups:
+            if np.abs(quad - group[0]).max() < 8.0:
+                group.append(quad)
+                break
+        else:
+            groups.append((val, [quad]))
+    groups.sort(key=lambda t: -t[0])
+    out = [q for _, group in groups[:max_count] for q in group]
+    return out, True
+
+
+def border_contrast(img: np.ndarray, quad: np.ndarray) -> np.ndarray:
+    """Перепад «внутри клетки → сразу за краем» для каждой из четырёх сторон.
+
+    У настоящей доски за краем идёт фон страницы или панель, и перепад есть
+    почти всегда. Если край «проходит по середине доски», по обе стороны
+    будут одинаковые поля и перепад близок к нулю. Это помогает достроить
+    доску, когда её низ закрыт другим окном.
+    """
+    q = np.asarray(quad, np.float32)
+    h, w = img.shape[:2]
+    center = q.mean(axis=0)
+    result = np.zeros(4, np.float32)
+    for i in range(4):
+        a, b = q[i], q[(i + 1) % 4]
+        direction = b - a
+        length = float(np.linalg.norm(direction))
+        if length < 4.0:
+            continue
+        direction = direction / length
+        normal = np.array([-direction[1], direction[0]], np.float32)
+        mid = (a + b) / 2.0
+        if np.dot(mid + normal * 10.0 - center, normal) < 0:
+            normal = -normal
+        ts = np.linspace(0.15, 0.85, 24, dtype=np.float32)
+        pts = a[None, :] + (b - a)[None, :] * ts[:, None]
+        pa = pts - normal[None, :] * 6.0
+        pb = pts + normal[None, :] * 10.0
+        ok = ((pa[:, 0] >= 0) & (pa[:, 0] < w) & (pa[:, 1] >= 0) & (pa[:, 1] < h) &
+              (pb[:, 0] >= 0) & (pb[:, 0] < w) & (pb[:, 1] >= 0) & (pb[:, 1] < h))
+        if ok.sum() < 10:
+            continue
+        ia = img[pa[ok][:, 1].astype(np.int32), pa[ok][:, 0].astype(np.int32)].astype(np.float32)
+        ib = img[pb[ok][:, 1].astype(np.int32), pb[ok][:, 0].astype(np.int32)].astype(np.float32)
+        diff = np.linalg.norm(np.median(ia, axis=0) - np.median(ib, axis=0))
+        result[i] = float(min(diff, 120.0))
+    return result
+
+
+def support_score(img: np.ndarray, quad: np.ndarray) -> float:
+    """Сколько сторон четырёхугольника совпадают с настоящими краями доски."""
+    return float(np.sum(border_contrast(img, quad) >= 60.0))
+
+
+def find_board(img: np.ndarray, min_score: float = 0.6) -> Optional[BoardView]:
     """Ищет доску на кадре. Возвращает BoardView или None."""
     if img is None or img.size == 0:
         return None
@@ -368,43 +689,60 @@ def find_board(img: np.ndarray, min_score: float = 0.5) -> Optional[BoardView]:
             continue
         candidates.append((0.0, quad))
 
+    # дополнительно — доска как решётка отдельных клеток: так она находится,
+    # даже если занимает лишь часть экрана или её низ перекрыт другим окном
+    for quad in _grid_candidates(small):
+        candidates.append((0.0, quad * inv))
+
     if not candidates:
         return None
+    # если часть доски закрыта чужим окном, по клеткам не понять, какая её
+    # строка видна — тогда положение уточняем по краям доски на кадре
+    quads = [q for _, q in candidates]
+    quads, borders_ok = _border_preferred(img, quads)
     # ранжируем по быстрой оценке, берём несколько лучших
-    scored = [(score_small(q), q) for _, q in candidates]
+    scored = [(score_small(q), q) for q in quads]
     scored.sort(key=lambda x: -x[0])
 
     best_score, best_quad = 0.0, None
-    tried = 0
-    seen: List[np.ndarray] = []
-    # сколько кандидатов уточнять: до 3 штук, плюс ещё, если пока ничего не нашли
-    max_tries = 3
-    for base_score, quad in scored:
-        if tried >= max_tries or best_score >= 0.93:
-            break
-        if any(np.abs(quad - q).max() < 3.0 for q in seen):
-            continue
-        seen.append(quad)
-        tried += 1
-        if tried == max_tries and best_score < min_score:
-            max_tries += 2
-        for variant in _grid_variants(quad):
-            refined, rs = refine_quad(small, variant * scale, size=BOARD_PX // 2,
+    if borders_ok:
+        # края доски уже задают её границы, а подгонка «по клеткам» на
+        # перекрытом кадре только перекосила бы четырёхугольник. Из кандидатов
+        # с настоящими краями берём тот, где лучше чередование клеток.
+        best_val = -1.0
+        for quad in quads:
+            score = alignment_score(warp_board(img, quad))
+            val = score + 0.05 * support_score(img, quad)
+            if val > best_val:
+                best_val, best_quad, best_score = val, quad, score
+    else:
+        tried = 0
+        seen: List[np.ndarray] = []
+        # сколько кандидатов уточнять: до 2, плюс ещё, если пока ничего не нашли
+        max_tries = 2
+        for base_score, quad in scored:
+            if tried >= max_tries or best_score >= 0.93:
+                break
+            if any(np.abs(quad - q).max() < 3.0 for q in seen):
+                continue
+            seen.append(quad)
+            tried += 1
+            if tried == max_tries and best_score < min_score:
+                max_tries += 2
+            refined, rs = refine_quad(small, quad * scale, size=BOARD_PX // 2,
                                       score_fn=lambda b: alignment_score(
                                           cv2.resize(b, (BOARD_PX, BOARD_PX))),
-                                      steps=(4.0, 2.0, 1.0))
+                                      steps=(3.0, 1.5))
             cand = refined * inv
             final = alignment_score(warp_board(img, cand))
             if final > best_score:
                 best_quad, best_score = cand, final
-
-    if best_quad is None:
-        best_quad = scored[0][1]
-        best_score = alignment_score(warp_board(img, best_quad))
-
-    best_quad, best_score = align_on_grid(img, best_quad, best_score)
-    if best_score >= min_score:
-        best_quad, best_score = refine_quad(img, best_quad, steps=(1.0, 0.75))
+        if best_quad is None:
+            best_quad = scored[0][1]
+            best_score = alignment_score(warp_board(img, best_quad))
+        best_quad, best_score = align_on_grid(img, best_quad, best_score)
+        if best_score >= min_score:
+            best_quad, best_score = refine_quad(img, best_quad, steps=(1.0, 0.75))
 
     if best_score < min_score:
         return None
@@ -414,7 +752,7 @@ def find_board(img: np.ndarray, min_score: float = 0.5) -> Optional[BoardView]:
 class BoardLocator:
     """Поиск доски с кэшированием: если доска не двигалась, полный поиск не нужен."""
 
-    def __init__(self, min_score: float = 0.5):
+    def __init__(self, min_score: float = 0.6):
         self.min_score = min_score
         self.quad: Optional[np.ndarray] = None
         self._shape: Optional[Tuple[int, int]] = None
