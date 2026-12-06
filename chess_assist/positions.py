@@ -83,6 +83,7 @@ class TurnTracker:
 
     default_turn: chess.Color = chess.WHITE
     history: List[Snapshot] = field(default_factory=list)
+    misses: int = 0                 # сколько раз подряд позиция «прыгнула»
 
     @property
     def last(self) -> Optional[Snapshot]:
@@ -90,6 +91,7 @@ class TurnTracker:
 
     def reset(self, turn: Optional[chess.Color] = None) -> None:
         self.history.clear()
+        self.misses = 0
         if turn is not None:
             self.default_turn = turn
 
@@ -123,11 +125,19 @@ class TurnTracker:
             turn = not prev.turn
             move = mover_w if prev.turn == chess.WHITE else mover_b
         else:
-            # позиция «прыгнула» — например, распознали с ошибкой.
-            # считаем, что ход перешёл к другой стороне.
-            turn = not prev.turn
-            move = None
+            # Позиция изменилась, но хода, который бы её объяснил, нет.
+            # Обычно это ошибка распознавания (блик, подсветка, фигура уехала
+            # на пиксель). Не переворачиваем очередь из-за этого: иначе
+            # программа «решает», что ходить должен соперник, хотя он уже
+            # сходил. Для игрока ничего не меняется — просто тот же ход.
+            snap = Snapshot(placement=placement_str, turn=prev.turn,
+                            confidence=confidence, last_move=prev.last_move,
+                            uncertain_turn=True)
+            self.history[-1] = snap
+            self.misses += 1
+            return snap
 
+        self.misses = 0
         snap = Snapshot(placement=placement_str, turn=turn, confidence=confidence,
                         last_move=move, uncertain_turn=move is None)
         self.history.append(snap)

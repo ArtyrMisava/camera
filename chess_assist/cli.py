@@ -36,9 +36,10 @@ import numpy as np
 
 from .engine import Analysis, make_engine
 from .overlay import overlay_moves
-from .pieces import (BoardReading, PieceClassifier, TemplateSet, read_board,
+from .pieces import (BoardReading, CellResult, PieceClassifier, TemplateSet, read_board,
+                     reading_from_grid,
                      validate_position)
-from .positions import Snapshot, TurnTracker
+from .positions import Snapshot, TurnTracker, move_leading_to
 from .vision import (BoardLocator, BoardView, build_view, find_board,
                      quad_from_box)
 from .window import (IS_WINDOWS, WindowInfo, WindowSource, find_window,
@@ -197,7 +198,21 @@ class ChessAssistant:
         view, reading = self.read(frame, quad)
         if view is None or reading is None:
             return None
-        snap = self.tracker.update(reading.fen.split()[0], reading.confidence)
+        placement = reading.fen.split()[0]
+        # снимок с ошибкой распознавания не должен ломать очередь хода:
+        # сперва чиним заведомо невозможные позиции, а если изменение позиции
+        # не объясняется ходом — пробуем убрать одну сомнительную фигуру
+        if not self._plausible(placement):
+            reading = self._repair(placement, reading)
+            placement = reading.fen.split()[0]
+        snap = self.tracker.update(placement, reading.confidence)
+        if snap.uncertain_turn:
+            prev = self.tracker.history[-2] if len(self.tracker.history) > 1 else None
+            if prev is not None:
+                fixed = self._explain(prev.placement, reading)
+                if fixed is not None and fixed.fen.split()[0] != placement:
+                    reading = fixed
+                    snap = self.tracker.update(reading.fen.split()[0], reading.confidence)
         analysis = self.hint_for(snap)
 
         my_turn = (snap.turn == (self.player == "white"))
@@ -220,6 +235,64 @@ class ChessAssistant:
             "label": label,
             "annotated": annotated,
         }
+
+    # -- защита от ошибок распознавания ------------------------------
+    def _plausible(self, placement: str) -> bool:
+        """Похожа ли позиция с картинки на настоящую доску.
+
+        Подсветка, стрелки и смазанные фигуры иногда дают «лишнюю» фигуру.
+        Тогда очередь хода определить нельзя, и лучше поправить одну-две
+        клетки, чем перевернуть ход и подсказать за соперника.
+        """
+        try:
+            board = chess.Board(f"{placement} w - - 0 1")
+        except ValueError:
+            return False
+        if not board.is_valid():
+            return False
+        if len(board.pieces(chess.PAWN, chess.WHITE)) > 8 or \
+                len(board.pieces(chess.PAWN, chess.BLACK)) > 8:
+            return False
+        return True
+
+    def _variants(self, reading, limit: int = 6):
+        """Снимки с одной выброшенной фигурой — от самой сомнительной."""
+        cells = [cell for row in reading.grid for cell in row]
+        order = [i for i in sorted(range(64), key=lambda i: cells[i].score)
+                 if cells[i].piece is not None][:limit]
+        for idx in order:
+            # idx — номер клетки 0..63 в порядке строк сверху вниз
+            grid = [[CellResult(None, None, 1.0)
+                     if (r * 8 + c) == idx else cell
+                     for c, cell in enumerate(row)]
+                    for r, row in enumerate(reading.grid)]
+            yield idx, reading_from_grid(grid, reading.confidence)
+
+    def _repair(self, placement: str, reading) -> "BoardReading":
+        """Чинит заведомо невозможную позицию (9 пешек, два короля и т. п.)."""
+        if self._plausible(placement):
+            return reading
+        for _idx, fixed in self._variants(reading, limit=4):
+            if self._plausible(fixed.fen.split()[0]):
+                return fixed
+        return reading
+
+    def _explain(self, prev_placement: str, reading) -> Optional["BoardReading"]:
+        """Ищет снимок, изменение которого объясняется ходом с прошлого кадра.
+
+        Если на клетку легла стрелка-подсказка, подсветка или блик, программа
+        видит «лишнюю» фигуру: позиция меняется так, как не может. Тогда
+        выбрасываем самую сомнительную фигуру и смотрим, объясняется ли
+        изменение обычным ходом.
+        """
+        for _idx, fixed in self._variants(reading):
+            cand = fixed.fen.split()[0]
+            if cand == prev_placement:
+                continue
+            if move_leading_to(prev_placement, cand, chess.WHITE) is not None or \
+                    move_leading_to(prev_placement, cand, chess.BLACK) is not None:
+                return fixed
+        return None
 
     def close(self):
         if hasattr(self.engine, "close"):

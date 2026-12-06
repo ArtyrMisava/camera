@@ -94,6 +94,47 @@ def _drop_text_specks(mask: np.ndarray, min_area_frac: float = 0.035,
     return out
 
 
+def _flatness(cell: np.ndarray, mask: np.ndarray, bg: np.ndarray) -> float:
+    """Насколько пятно «плоское»: перепад внутри него к контрасту с полем.
+
+    У настоящей фигуры всегда есть светотень и контур, поэтому внутри маски
+    много мелких перепадов. У заливки подсветки и у стрелки внутри всё
+    ровно — перепад остаётся только по самому краю пятна.
+    """
+    gray = cv2.cvtColor(cell, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    magnitude = np.hypot(gx, gy)
+    inner = cv2.erode(mask, np.ones((3, 3), np.uint8)) > 0
+    if np.count_nonzero(inner) < 20:
+        return 1.0
+    px = cell[mask > 0].astype(np.float32)
+    contrast = float(np.linalg.norm(np.median(px, axis=0) - bg.astype(np.float32)))
+    return float(np.mean(magnitude[inner]) / max(contrast, 1.0))
+
+
+def is_highlight(cell: np.ndarray, mask: np.ndarray) -> bool:
+    """Похоже ли «пятно» в клетке на подсветку хода, а не на фигуру.
+
+    Клиенты (chess.com, lichess) показывают последний ход заливкой клетки и
+    стрелкой в цвет темы. Такая заливка полупрозрачная и ровная: она цветнее
+    поля, но внутри неё нет светотени. У фигуры наоборот — либо цвет
+    не такой, как у поля, либо внутри есть контур и тени. По этим двум
+    признакам заливка и стрелка отличаются от фигуры с большим запасом.
+    """
+    h, w = mask.shape[:2]
+    area = float(np.count_nonzero(mask)) / float(h * w)
+    if area < EMPTY_AREA_RATIO or area > 0.85:
+        return False
+    px = cell[mask > 0]
+    if len(px) < 40:
+        return False
+    if area > 0.6:
+        return False
+    bg = background_color(cell)
+    return _flatness(cell, mask, bg) < 0.33
+
+
 def mask_luminance(cell: np.ndarray, mask: np.ndarray) -> float:
     bgr = cell[mask > 0]
     if bgr.size == 0:
@@ -315,6 +356,22 @@ class PieceClassifier:
         return None
 
     def classify(self, cell: np.ndarray) -> CellResult:
+        """Распознаёт клетку; если похоже на подсветку — считает её пустой."""
+        res = self._classify(cell)
+        if res.piece is None or res.score < 0.7:
+            return res
+        if cell.shape[0] != CELL_PX:
+            cell = cv2.resize(cell, (CELL_PX, CELL_PX), interpolation=cv2.INTER_AREA)
+        m = max(1, CELL_PX // 32)
+        cell = cv2.resize(cell[m:CELL_PX - m, m:CELL_PX - m], (CELL_PX, CELL_PX),
+                          interpolation=cv2.INTER_AREA)
+        mask = piece_mask(cell)
+        if is_highlight(cell, mask):
+            # заливка последнего хода или стрелка в цвет темы — не фигура
+            return CellResult(None, None, 0.55)
+        return res
+
+    def _classify(self, cell: np.ndarray) -> CellResult:
         if cell.shape[0] != CELL_PX:
             cell = cv2.resize(cell, (CELL_PX, CELL_PX), interpolation=cv2.INTER_AREA)
         # небольшой отступ: чужая клетка по краю не должна попасть в маску
@@ -325,6 +382,9 @@ class PieceClassifier:
         area = np.count_nonzero(mask) / float(CELL_PX * CELL_PX)
         if area < EMPTY_AREA_RATIO:
             return CellResult(None, None, 1.0 if area < EMPTY_AREA_RATIO / 2 else 0.7)
+        if is_highlight(cell, mask):
+            # подсветка хода или стрелка в цвет темы — клетка на самом деле пуста
+            return CellResult(None, None, 0.9)
 
         luma = mask_luminance(cell, mask)
         thr = self._color_threshold()
@@ -408,6 +468,27 @@ def read_board(view, classifier: PieceClassifier,
 
 def confidence_of(reading: BoardReading) -> float:
     return reading.confidence
+
+
+def reading_from_grid(grid, confidence: float = 0.0) -> BoardReading:
+    """Собирает BoardReading из готовой сетки клеток (для правки распознавания)."""
+    fen_rows = []
+    for row in grid:
+        empty, out = 0, ""
+        for cell in row:
+            if cell.piece is None:
+                empty += 1
+            else:
+                if empty:
+                    out += str(empty)
+                    empty = 0
+                out += cell.symbol
+        if empty:
+            out += str(empty)
+        fen_rows.append(out)
+    placement = "/".join(fen_rows)
+    return BoardReading(fen=f"{placement} w - - 0 1", grid=grid,
+                        confidence=confidence)
 
 
 def validate_position(reading: BoardReading) -> List[str]:

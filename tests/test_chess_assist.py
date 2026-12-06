@@ -112,6 +112,40 @@ class TestBoardDetection(unittest.TestCase):
         self.assertLess(abs(found[:, 0].max() - (x + 522)), 24)
         self.assertLess(abs(found[:, 1].max() - (y + 522)), 24)
 
+    def test_move_arrow_does_not_create_piece(self):
+        """Стрелка-подсказка на пустой клетке не должна читаться как фигура."""
+        from chess_assist.overlay import overlay_moves
+        from chess_assist.pieces import PieceClassifier, TemplateSet, read_board
+        board = chess.Board()
+        for san in ("e4", "c5"):
+            board.push_san(san)
+        img = render_position(TEMPLATES, board, theme=1, cell=88, last_move=board.peek())
+        # стрелка последнего хода, как у chess.com: из c7 в c5
+        img = overlay_moves(img, None, "c7c5", arrow=True, label="")
+        view = find_board(img)
+        self.assertIsNotNone(view)
+        reading = read_board(view, PieceClassifier(TEMPLATES))
+        self.assertEqual(reading.fen.split()[0], board.board_fen())
+
+    def test_soft_highlight_is_not_a_piece(self):
+        """Полупрозрачная заливка/луч в цвет поля не превращается в фигуру."""
+        from chess_assist.pieces import PieceClassifier, TemplateSet
+        board = chess.Board()
+        img = render_position(TEMPLATES, board, theme=1, cell=88)
+        # клетка e4 пустая: заливаем её «своим» оттенком поля, как подсветку
+        x0 = 4 * 88 + 6
+        y0 = 4 * 88 + 6
+        patch = img[y0:y0 + 76, x0:x0 + 76].astype(np.int16)
+        tint = np.array([130, 190, 120], np.int16)
+        img[y0:y0 + 76, x0:x0 + 76] = np.clip(patch * 0.6 + tint * 0.4, 0, 255).astype(np.uint8)
+        # и диагональный «луч» через соседнюю пустую клетку d4
+        cv2.line(img, (3 * 88 + 10, 5 * 88 + 70), (4 * 88 + 70, 3 * 88 + 10),
+                 (120, 200, 100), 9, cv2.LINE_AA)
+        view = find_board(img)
+        self.assertIsNotNone(view)
+        reading = read_board(view, PieceClassifier(TEMPLATES))
+        self.assertEqual(reading.fen.split()[0], board.board_fen())
+
     def test_no_board_on_plain_image(self):
         img = np.full((300, 300, 3), 128, np.uint8)
         self.assertIsNone(find_board(img))
@@ -178,6 +212,27 @@ class TestTurnTracking(unittest.TestCase):
             snap = tracker.update(board.board_fen())
             self.assertEqual(snap.turn, board.turn, f"после {san}")
             self.assertIsNotNone(snap.last_move)
+
+    def test_unexplained_change_keeps_turn(self):
+        """Ошибка распознавания не должна отдавать ход сопернику."""
+        tracker = TurnTracker()
+        board = chess.Board()
+        tracker.update(board.board_fen())
+        board.push_san("e4")
+        snap = tracker.update(board.board_fen())
+        self.assertEqual(snap.turn, chess.BLACK)          # ход перешёл к чёрным
+        board.push_san("e5")
+        snap = tracker.update(board.board_fen())
+        self.assertEqual(snap.turn, chess.WHITE)          # мой ход
+        # на кадре «появился» лишний белый слон на c6 — так быть не может
+        broken = chess.Board()
+        for move in ("e4", "e5"):
+            broken.push_san(move)
+        broken.set_piece_at(chess.C6, chess.Piece(chess.BISHOP, chess.WHITE))
+        snap = tracker.update(broken.board_fen())
+        self.assertEqual(snap.turn, chess.WHITE,
+                         "непонятное изменение позиции не переворачивает очередь")
+        self.assertTrue(snap.uncertain_turn)
 
     def test_move_leading_to(self):
         before = chess.Board().board_fen()
