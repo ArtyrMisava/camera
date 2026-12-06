@@ -222,58 +222,133 @@ PST = {
 
 MATE = 100000
 
+#: сколько секунд максимум доигрывать вариант для показа
+PV_TIME = 0.15
+
 
 def evaluate(board: chess.Board) -> int:
-    """Оценка позиции в сантипешках с точки зрения стороны, которая ходит."""
+    """Оценка позиции в сантипешках с точки зрения стороны, которая ходит.
+
+    Кроме цены фигур учитываются: позиция фигур (таблицы), пара слонов,
+    сдвоенные и отсталые пешки, открытые линии для ладей и пешки у кромки.
+    Без этого поиск на малой глубине «обдумывает» только тактику и может
+    отдавать фигуры за пешки в долгую.
+    """
     if board.is_checkmate():
         return -MATE
     if board.is_stalemate() or board.is_insufficient_material():
         return 0
     total = 0
+    pawns = {chess.WHITE: [0] * 8, chess.BLACK: [0] * 8}
+    bishops = {chess.WHITE: 0, chess.BLACK: 0}
+    rooks = {chess.WHITE: [], chess.BLACK: []}
+    kings = {chess.WHITE: -1, chess.BLACK: -1}
     for sq, piece in board.piece_map().items():
         idx = sq if piece.color == chess.WHITE else chess.square_mirror(sq)
-        val = PIECE_VALUE[piece.piece_type] + PST[piece.piece_type][idx]
-        total += val if piece.color == chess.WHITE else -val
+        pt = piece.piece_type
+        total += (PIECE_VALUE[pt] + PST[pt][idx]) * (1 if piece.color else -1)
+        if pt == chess.PAWN:
+            pawns[piece.color][sq & 7] += 1
+        elif pt == chess.BISHOP:
+            bishops[piece.color] += 1
+        elif pt == chess.ROOK:
+            rooks[piece.color].append(sq & 7)
+        elif pt == chess.KING:
+            kings[piece.color] = sq
+
+    for color, sign in ((chess.WHITE, 1), (chess.BLACK, -1)):
+        mine, theirs = pawns[color], pawns[not color]
+        extra = 0
+        if bishops[color] >= 2:
+            extra += 30                      # пара слонов
+        for f in range(8):
+            n = mine[f]
+            if n > 1:
+                extra -= 15 * (n - 1)        # сдвоенные пешки
+            elif n and not theirs[f]:
+                extra += 8                   # есть полуоткрытая линия
+            if n == 1:
+                near = (mine[f - 1] if f else 0) + (mine[f + 1] if f < 7 else 0)
+                if not near:
+                    extra += 5               # изолированная пешка — слабость
+        for f in rooks[color]:               # открытые линии для ладей
+            if not mine[f]:
+                extra += 15 if not theirs[f] else 8
+        # король в центре без права на рокировку — плохо
+        ksq = kings[color]
+        if ksq >= 0 and (ksq & 7) in (3, 4) and not board.has_castling_rights(color):
+            extra -= 20
+        total += sign * extra
     return total if board.turn == chess.WHITE else -total
 
 
 class BuiltinEngine:
     name = "Builtin"
 
-    def __init__(self, max_depth: int = 4, fast_mate: bool = False):
+    def __init__(self, max_depth: int = 6, fast_mate: bool = False):
         self.max_depth = max_depth
         self.fast_mate = fast_mate
         self.nodes = 0
+        self._eval_cache: dict = {}
+        self._tt: dict = {}
 
     # --- поиск --------------------------------------------------------
-    def _order(self, board: chess.Board, moves: List[chess.Move]) -> List[chess.Move]:
-        def key(m: chess.Move):
-            score = 0
-            if board.is_capture(m):
-                victim = board.piece_at(m.to_square)
-                attacker = board.piece_at(m.from_square)
-                if victim and attacker:
-                    score += 10 * PIECE_VALUE[victim.piece_type] - PIECE_VALUE[attacker.piece_type]
-                else:
-                    score += 100
-            if m.promotion:
-                score += 800
-            if board.gives_check(m):
-                score += 50 if not self.fast_mate else 400
-            return -score
-        return sorted(moves, key=key)
+    def _move_score(self, board: chess.Board, m: chess.Move) -> int:
+        """Грубая ценность хода для сортировки (чем больше — тем раньше)."""
+        piece = board.piece_at(m.from_square)
+        score = 0
+        target = board.piece_at(m.to_square)
+        if target is not None:
+            attacker = PIECE_VALUE[piece.piece_type] if piece else 0
+            score += 10 * PIECE_VALUE[target.piece_type] - attacker
+        elif m.promotion:
+            score += 800
+        elif board.is_en_passant(m):
+            score += 100
+        elif piece is not None:
+            # спокойный ход: чуть предпочитаем центральные поля и развитие
+            to = m.to_square
+            score -= PST[piece.piece_type][to if piece.color else chess.square_mirror(to)] // 12
+        if m.promotion:
+            score += 800
+        return score
+
+    def _order(self, board: chess.Board, moves: List[chess.Move],
+               first: Optional[chess.Move] = None) -> List[chess.Move]:
+        """Упорядочивает ходы: взятия и превращения — вперёд.
+
+        Быстрый порядок важен не меньше самой оценки: с хорошим порядком
+        альфа-бета отсекает почти всё и успевает на пару полуходов глубже.
+        """
+        if first is not None and first in moves:
+            rest = [m for m in moves if m != first]
+            return [first] + sorted(rest, key=lambda m: -self._move_score(board, m))
+        return sorted(moves, key=lambda m: -self._move_score(board, m))
+
+    def _eval(self, board: chess.Board) -> int:
+        """Оценка с кэшем: в поиске одни и те же позиции всплывают подолгу."""
+        key = board._transposition_key() if hasattr(board, "_transposition_key") \
+            else (board.board_fen(), board.turn)
+        val = self._eval_cache.get(key)
+        if val is None:
+            if len(self._eval_cache) > 60000:
+                self._eval_cache.clear()
+            val = self._eval_cache[key] = evaluate(board)
+        return val
 
     def _quiesce(self, board: chess.Board, alpha: int, beta: int, depth: int = 0) -> int:
-        stand = evaluate(board)
+        if depth < 3 and board.is_check():
+            # из шаха «спокойных» ходов нет: обязаны ответить
+            return self._evade(board, alpha, beta, depth)
+        stand = self._eval(board)
         if stand >= beta:
             return beta
         if stand > alpha:
             alpha = stand
-        if depth >= 4:
+        if depth >= 6:
             return alpha
-        moves = [m for m in board.legal_moves if board.is_capture(m) or m.promotion]
+        moves = [m for m in board.generate_legal_captures()]
         for move in self._order(board, moves):
-            self.nodes += 1
             board.push(move)
             score = -self._quiesce(board, -beta, -alpha, depth + 1)
             board.pop()
@@ -283,46 +358,107 @@ class BuiltinEngine:
                 alpha = score
         return alpha
 
-    def _negamax(self, board: chess.Board, depth: int, alpha: int, beta: int,
-                 deadline: float, ply: int = 0) -> int:
-        if self.nodes % 512 == 0 and time.time() > deadline:
-            raise TimeoutError
-        if board.is_game_over(claim_draw=False):
-            if board.is_checkmate():
-                return -MATE + ply
-            return 0
-        if depth == 0:
-            return self._quiesce(board, alpha, beta)
+    def _evade(self, board: chess.Board, alpha: int, beta: int, depth: int) -> int:
+        """Ответ на шах: считаем все ходы (в спокойном поиске их не бывает)."""
         best = -MATE * 2
         for move in self._order(board, list(board.legal_moves)):
-            self.nodes += 1
             board.push(move)
             try:
-                score = -self._negamax(board, depth - 1, -beta, -alpha, deadline, ply + 1)
+                score = -self._quiesce(board, -beta, -alpha, depth + 1)
             finally:
                 board.pop()
             if score > best:
                 best = score
             if best > alpha:
                 alpha = best
-            if alpha >= beta:
-                break
-        return best
+                if alpha >= beta:
+                    break
+        return best if best > -MATE else -MATE
 
-    def _search_root(self, board: chess.Board, depth: int, deadline: float):
-        alpha, beta = -MATE * 2, MATE * 2
-        scored = []
-        for move in self._order(board, list(board.legal_moves)):
-            self.nodes += 1
+    def _negamax(self, board: chess.Board, depth: int, alpha: int, beta: int,
+                 deadline: float, ply: int = 0) -> int:
+        self.nodes += 1
+        if self.nodes & 0x1FF == 0 and time.time() > deadline:
+            raise TimeoutError
+        if board.is_game_over(claim_draw=False):
+            if board.is_checkmate():
+                return -MATE + ply
+            return 0
+        if depth <= 0:
+            # продолжение взятий/превращений обязательно: иначе поиск
+            # «не видит», что только что отдал фигуру
+            return self._quiesce(board, alpha, beta)
+
+        # та же позиция часто встречается по разным порядкам ходов: если её
+        # уже считали не мельче — берём готовый результат
+        key = board._transposition_key()
+        hit = self._tt.get(key)
+        tt_move = None
+        if hit is not None:
+            tt_depth, tt_score, tt_flag, tt_move = hit
+            if tt_depth >= depth:
+                if tt_flag == 0:                     # точное значение
+                    return tt_score
+                if tt_flag > 0 and tt_score >= beta:  # нижняя граница
+                    return tt_score
+                if tt_flag < 0 and tt_score <= alpha:  # верхняя граница
+                    return tt_score
+
+        best = -MATE * 2
+        alpha0 = alpha
+        check_ply = ply + 1
+        for move in self._order(board, list(board.legal_moves), first=tt_move):
             board.push(move)
             try:
-                score = -self._negamax(board, depth - 1, -beta, -alpha, deadline, 1)
+                score = -self._negamax(board, depth - 1, -beta, -alpha, deadline, check_ply)
+            finally:
+                board.pop()             # откат обязателен и при таймауте
+            if score > best:
+                best = score
+                tt_move = move
+            if best > alpha:
+                alpha = best
+                if alpha >= beta:
+                    break
+
+        if best <= alpha0:
+            flag = -1                    # все ходы не лучше alpha — верхняя граница
+        elif best >= beta:
+            flag = 1                     # отсечение — нижняя граница
+        else:
+            flag = 0
+        if len(self._tt) > 400000:
+            self._tt.clear()
+        self._tt[key] = (depth, best, flag, tt_move)
+        return best
+
+    def _search_root(self, board: chess.Board, depth: int, deadline: float,
+                     first: Optional[chess.Move] = None,
+                     partial: bool = False):
+        """Считает все ходы корня; при нехватке времени — TimeoutError.
+
+        При ``partial=True`` (доигрывание варианта) вместо исключения
+        возвращается то, что успели посчитать: незаконченный поиск не должен
+        оставлять в результате ход, которого в позиции нет.
+        """
+        scored = []
+        alpha = -MATE * 2
+        moves = self._order(board, list(board.legal_moves), first=first)
+        for move in moves:
+            if partial and time.time() > deadline:
+                break
+            board.push(move)
+            try:
+                # окно (alpha, +inf): отсечения «сверху» нет, поэтому оценки
+                # сравнимы между собой, а лишние ветки всё равно отсекаются
+                score = -self._negamax(board, depth - 1, -MATE * 2, -alpha,
+                                       deadline, 1)
             finally:
                 board.pop()
             scored.append((score, move))
             if score > alpha:
                 alpha = score
-            if time.time() > deadline:
+            if not partial and time.time() > deadline:
                 raise TimeoutError
         scored.sort(key=lambda x: -x[0])
         return scored
@@ -351,13 +487,17 @@ class BuiltinEngine:
                             score_cp=0 if not board.is_checkmate() else None,
                             mate_in=0 if board.is_checkmate() else None)
         self.nodes = 0
-        deadline = time.time() + max(movetime, 0.05)
+        self._eval_cache.clear()
+        self._tt.clear()
+        deadline = time.time() + movetime
         max_depth = depth or self.max_depth
         best_scored = []
         reached = 0
         for d in range(1, max_depth + 1):
+            # из предыдущей итерации: лучший ход пробуем первым (порядок ходов)
+            first = best_scored[0][1] if best_scored else None
             try:
-                best_scored = self._search_root(board, d, deadline)
+                best_scored = self._search_root(board, d, deadline, first=first)
                 reached = d
             except TimeoutError:
                 break
@@ -379,14 +519,11 @@ class BuiltinEngine:
         # краткий PV: доигрываем лучшие ходы жадно ещё на пару полуходов
         b = board.copy()
         b.push(move)
-        pv_deadline = time.time() + 0.2
-        for _ in range(2):
+        pv_deadline = time.time() + PV_TIME
+        while len(pv) < 3:
             if b.is_game_over(claim_draw=False) or time.time() > pv_deadline:
                 break
-            try:
-                scored = self._search_root(b, 2, pv_deadline)
-            except TimeoutError:
-                break
+            scored = self._search_root(b, 2, pv_deadline, partial=True)
             if not scored:
                 break
             b.push(scored[0][1])

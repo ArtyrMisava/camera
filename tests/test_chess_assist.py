@@ -437,6 +437,88 @@ class TestAssistantResilience(unittest.TestCase):
         self.assertEqual(a.engine_error, "")
 
 
+class TestResponsiveness(unittest.TestCase):
+    """Расчёт идёт в фоне, а одинаковые кадры не пересчитываются."""
+
+    def test_worker_keeps_main_thread_free(self):
+        """Пока движок думает, главный поток успевает рисовать кадры."""
+        import time as _t
+        from chess_assist.cli import AnalysisWorker, ChessAssistant
+
+        class Slow:
+            name = "Slow"
+
+            def analyse(self, fen, movetime=1.0, depth=None):
+                _t.sleep(0.6)
+                return Analysis(fen=fen, best_move=chess.Move.from_uci("e2e4"))
+
+            def close(self):
+                pass
+
+        a = ChessAssistant.__new__(ChessAssistant)
+        from chess_assist.pieces import PieceClassifier
+        from chess_assist.positions import TurnTracker
+        a.templates = TEMPLATES
+        a.classifier = PieceClassifier(TEMPLATES)
+        a.fast_mate = False
+        a.engine = Slow()
+        a.engine_error = ""
+        a.movetime = 1.0
+        a.player = "white"
+        a.flip = False
+        a.tracker = TurnTracker(default_turn=chess.WHITE)
+        a.locator = BoardLocator()
+        a._analysis = None
+        a._thumb_cache = None
+
+        frame = put_on_desktop(render_position(TEMPLATES, chess.Board()), seed=0)
+        worker = AnalysisWorker(a)
+        worker.submit(frame.copy())
+        _t.sleep(0.05)
+        self.assertTrue(worker.busy)          # расчёт идёт в фоне
+        # главный поток за это время не блокируется
+        started = _t.time()
+        for _ in range(20):
+            worker.poll()
+            _t.sleep(0.01)
+        self.assertLess(_t.time() - started, 0.4)
+        result = None
+        for _ in range(100):
+            result = worker.poll()
+            if result is not None:
+                break
+            _t.sleep(0.05)
+        worker.stop()
+        self.assertIsNotNone(result)
+        self.assertEqual(result["analysis"].best_san, "e4")
+
+    def test_same_frame_is_skipped(self):
+        """Кадр с той же доской не требует повторного распознавания."""
+        from chess_assist.cli import ChessAssistant
+        a = ChessAssistant(engine="builtin", depth=2, movetime=0.2)
+        frame = put_on_desktop(render_position(TEMPLATES, chess.Board()), seed=0)
+        self.assertIsNotNone(a.step(frame))
+        first = a.same_as_last(frame)             # первый раз — кэша ещё нет
+        self.assertIsInstance(first, bool)
+        self.assertTrue(a.same_as_last(frame))    # дальше — «доска та же»
+        a.close()
+
+    def test_changed_frame_is_detected(self):
+        """Ход на доске не должен теряться из-за пропуска кадров."""
+        from chess_assist.cli import ChessAssistant
+        a = ChessAssistant(engine="builtin", depth=2, movetime=0.2)
+        board = chess.Board()
+        frame = put_on_desktop(render_position(TEMPLATES, board), seed=0)
+        self.assertIsNotNone(a.step(frame))
+        a.same_as_last(frame)                     # запоминаем кадр
+        self.assertTrue(a.same_as_last(frame))
+        board.push_san("e4")
+        moved = put_on_desktop(render_position(TEMPLATES, board,
+                                              last_move=board.peek()), seed=0)
+        self.assertFalse(a.same_as_last(moved))
+        a.close()
+
+
 class TestWindowPicking(unittest.TestCase):
     """Логика выбора окна: без Windows проверяем разбор списка и заголовков."""
 

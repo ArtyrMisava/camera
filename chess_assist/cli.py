@@ -41,7 +41,7 @@ from .pieces import (BoardReading, CellResult, PieceClassifier, TemplateSet, rea
                      validate_position)
 from .positions import Snapshot, TurnTracker, move_leading_to
 from .vision import (BoardLocator, BoardView, build_view, find_board,
-                     quad_from_box)
+                     quad_from_box, warp_board)
 from .window import (IS_WINDOWS, WindowInfo, WindowSource, find_window,
                      fit_preview, list_windows, pick_window, place_beside)
 
@@ -153,6 +153,91 @@ class ClipboardSource(Source):
 # --------------------------------------------------------------------------
 # конвейер
 # --------------------------------------------------------------------------
+class AnalysisWorker:
+    """Считает подсказку в фоне, чтобы окно не замирало.
+
+    Раньше распознавание доски, чтение клеток и поиск движка шли в том же
+    потоке, что и показ кадра: на каждом ходе картинка «застывала» на 1-3
+    секунды. Теперь главный поток только снимает кадр и рисует, а расчёт
+    идёт здесь.
+
+    На вход — кадр, на выходе — результат ``ChessAssistant.step``. Быстрые
+    кадры не копятся: пока считается текущий, новые кадры заменяют друг
+    друга, и в работу идёт самый свежий.
+    """
+
+    def __init__(self, assistant: "ChessAssistant", arrow: bool = True):
+        import queue
+        import threading
+
+        self.assistant = assistant
+        self.arrow = arrow
+        self._queue = queue.Queue(maxsize=1)
+        self._thread = threading.Thread(target=self._run, name="chess-assist-worker",
+                                        daemon=True)
+        self._result = None
+        self._error: Optional[BaseException] = None
+        self._busy = True
+        self._stop = False
+        self._lock = threading.Lock()
+        self._thread.start()
+
+    # -- из главного потока ------------------------------------------
+    def submit(self, frame: np.ndarray) -> None:
+        """Отдать свежий кадр; если рабочий ещё занят — заменить кадр в очереди."""
+        if self._stop:
+            return
+        try:
+            self._queue.get_nowait()        # старый кадр уже неактуален
+        except Exception:
+            pass
+        try:
+            self._queue.put_nowait(frame)
+        except Exception:
+            pass
+
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
+    def poll(self):
+        """Забрать готовый результат (или None). Ошибку расчёта возвращает наружу."""
+        with self._lock:
+            result, error = self._result, self._error
+            self._result = self._error = None
+        if error is not None:
+            raise error
+        return result
+
+    def stop(self) -> None:
+        self._stop = True
+        try:
+            self._queue.put_nowait(None)
+        except Exception:
+            pass
+        self._thread.join(timeout=2.0)
+
+    # -- в фоне ------------------------------------------------------
+    def _run(self) -> None:
+        while not self._stop:
+            try:
+                frame = self._queue.get(timeout=0.2)
+            except Exception:
+                self._busy = False
+                continue
+            if frame is None or self._stop:
+                break
+            self._busy = True
+            try:
+                result = self.assistant.step(frame, arrow=self.arrow)
+                error = None
+            except BaseException as e:      # расчёт упал — сообщим главному потоку
+                result, error = None, e
+            with self._lock:
+                self._result, self._error = result, error
+            self._busy = False
+
+
 class ChessAssistant:
     def __init__(self, templates: Path = DEFAULT_TEMPLATES, engine: str = "auto",
                  depth: Optional[int] = None, movetime: float = 1.0,
@@ -171,6 +256,7 @@ class ChessAssistant:
         self.tracker = TurnTracker(default_turn=start_turn)
         self.locator = BoardLocator()
         self._analysis: Optional[Analysis] = None
+        self._thumb_cache: Optional[np.ndarray] = None
 
     # -- чтение доски ------------------------------------------------
     def read(self, frame: np.ndarray, quad: Optional[np.ndarray] = None):
@@ -201,6 +287,40 @@ class ChessAssistant:
     def hint_for(self, snap: Snapshot) -> Analysis:
         """Анализ позиции с точки зрения игрока (если его ход) или поиск ответа."""
         return self.analyse(snap.fen())
+
+    # -- быстрая проверка «доска та же» ------------------------------
+    def same_as_last(self, frame: np.ndarray) -> bool:
+        """Не изменилась ли доска с прошлого кадра (дёшево, без распознавания).
+
+        Фигуры ходят редко — большую часть времени на экране одно и то же.
+        Сравниваем маленький эскиз области доски: если он не изменился,
+        распознавать и считать заново нечего. Но одно и то же сравнение на
+        настоящем экране даёт мелкий «дрожащий» шум отрисовки, поэтому
+        смотрим на долю заметно изменившихся пикселей, а не на среднюю
+        разницу: одиночный ход двигает всего пару клеток.
+        """
+        quad = getattr(self.locator, "quad", None)
+        if quad is None:
+            return False
+        thumb = self._thumb(frame, quad)
+        if thumb is None:
+            return False
+        prev = self._thumb_cache
+        self._thumb_cache = thumb
+        if prev is None or prev.shape != thumb.shape:
+            return False
+        changed = float(np.mean(np.abs(thumb.astype(np.int16) -
+                                       prev.astype(np.int16)) > 12))
+        return changed < 0.02
+
+    @staticmethod
+    def _thumb(frame: np.ndarray, quad: np.ndarray) -> Optional[np.ndarray]:
+        try:
+            warped = warp_board(frame, quad)
+        except Exception:
+            return None
+        small = cv2.resize(warped, (32, 32), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
     # -- один шаг ----------------------------------------------------
     def step(self, frame: np.ndarray, quad: Optional[np.ndarray] = None,
@@ -660,6 +780,7 @@ def cmd_watch(args) -> int:
     frozen: Optional[np.ndarray] = None
     res = None
     misses = 0
+    worker = AnalysisWorker(assistant, arrow=not args.no_arrows)
     try:
         while True:
             try:
@@ -692,35 +813,38 @@ def cmd_watch(args) -> int:
                 print("Окно свёрнуто или недоступно — жду...", end="\r")
                 time.sleep(0.5)
                 continue
-            now = time.time()
-            if res is None and now - last_attempt < 0.7:
-                # не ищем доску на каждом кадре: это дорого, а окно обычно
-                # не двигается чаще пары раз в секунду
-                disp = _keyboard_hint(frame, MISS_TEXT)
-                _show(disp, args, preview_pos)
-                preview_pos = None
-                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
-                    break
-                continue
-            last_attempt = now
+
+            # 1) забираем готовый результат фонового расчёта
             try:
-                res = assistant.step(frame, arrow=not args.no_arrows)
+                fresh = worker.poll()
             except Exception as e:
                 # один плохой кадр не должен закрывать программу посреди партии
                 print(f"\nСбой обработки кадра: {type(e).__name__}: {e}", file=sys.stderr)
+                fresh = None
                 res = None
+                misses += 1
+            if fresh is not None:
+                res = fresh
+                misses = 0
+
+            # 2) решаем, нужно ли вообще считать этот кадр
+            now = time.time()
+            if frozen is None and not worker.busy and now - last_attempt >= args.interval:
+                if res is not None and assistant.same_as_last(frame):
+                    pass            # доска та же — распознавать и думать не нужно
+                else:
+                    last_attempt = now
+                    worker.submit(frame.copy())
+
             if res is None:
                 disp = _keyboard_hint(frame, MISS_TEXT)
-                misses += 1
-                # совет печатаем редко, иначе консоль «заливается» красным
-                if time.time() - last_miss_print > 8.0:
+                if not worker.busy and now - last_miss_print > 8.0:
                     print("Доска не найдена. Проверьте: окно игры не перекрыто, "
-                          "доска видна хотя бы наполовину. Пункт 3 меню — выбрать окно.",
+                          "доска видна хотя бы наполовину. Пункт 5 меню — выбрать окно.",
                           file=sys.stderr)
-                    last_miss_print = time.time()
+                    last_miss_print = now
             else:
                 disp = res["annotated"]
-                misses = 0
                 now = time.time()
                 if getattr(assistant.engine, "fell_back", False) and \
                         not getattr(assistant, "_fallback_reported", False):
@@ -735,8 +859,10 @@ def cmd_watch(args) -> int:
                     last_print = now
 
             if args.no_window:
-                time.sleep(max(0.0, args.interval))
-                if args.once:
+                # без окна нечего рисовать, но опрос всё равно редкий:
+                # работа идёт в фоне и главный поток не должен крутиться вхолостую
+                time.sleep(0.02)
+                if args.once and res is not None:
                     break
                 continue
 
@@ -759,17 +885,17 @@ def cmd_watch(args) -> int:
                 print("Сохранено:", fn)
             if key == ord("r"):
                 assistant.tracker.reset()
+                assistant.locator.reset()
             if key in (ord("]"), ord("[")):
                 assistant.tracker.default_turn = not assistant.tracker.default_turn
                 if assistant.tracker.last:
                     assistant.tracker.last.turn = assistant.tracker.default_turn
-            if frozen is None:
-                time.sleep(max(0.0, args.interval))
-            if args.once and frozen is None:
+            if args.once and res is not None and frozen is None:
                 break
     except KeyboardInterrupt:
         pass
     finally:
+        worker.stop()
         src.close()
         assistant.close()
         if not args.no_window:

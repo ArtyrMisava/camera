@@ -38,23 +38,27 @@ def background_color(cell: np.ndarray) -> np.ndarray:
     всегда цвет поля. Это устойчивее, чем смотреть только на края: если
     нарезка чуть сдвинута, в краевую полосу попадает соседнее поле.
     """
-    q = (cell.reshape(-1, 3) // 4) * 4
-    colors, counts = np.unique(q, axis=0, return_counts=True)
-    mode = colors[np.argmax(counts)].astype(np.float32)
-    flat = cell.reshape(-1, 3).astype(np.float32)
-    near = flat[np.linalg.norm(flat - mode, axis=1) < 20]
-    return near.mean(axis=0) if len(near) else mode
+    flat = cell.reshape(-1, 3)
+    # сетка 32x32x32: мода по ней совпадает с точной, но считается одной
+    # гистограммой (bincount) вместо сортировки всех 4096 пикселей
+    q = (flat >> 3).astype(np.int32)
+    key = (q[:, 0] << 10) | (q[:, 1] << 5) | q[:, 2]
+    counts = np.bincount(key, minlength=32768)
+    best = int(np.argmax(counts))
+    return flat[key == best].mean(axis=0).astype(np.float32)
 
 
 def piece_mask(cell: np.ndarray, threshold: float = 22.0,
-               min_saturation: float = 0.0) -> np.ndarray:
+               min_saturation: float = 0.0,
+               bg: Optional[np.ndarray] = None) -> np.ndarray:
     """Бинарная маска фигуры для клетки 64x64.
 
     Фигура — это то, что отличается от цвета поля. Дополнительно отсекаем
     «цветной» мусор (например, подсветку координат или подсказки в цвет
     клетки), если задан ``min_saturation``.
     """
-    bg = background_color(cell)
+    if bg is None:
+        bg = background_color(cell)
     dist = np.linalg.norm(cell.astype(np.float32) - bg.astype(np.float32), axis=2)
     mask = (dist > threshold).astype(np.uint8) * 255
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
@@ -133,11 +137,17 @@ def is_highlight(cell: np.ndarray, mask: np.ndarray) -> bool:
     return _flatness(cell, mask, bg) < 0.33
 
 
+# коэффициенты перевода BGR -> яркость (как cv2.COLOR_BGR2GRAY)
+_LUMA_B, _LUMA_G, _LUMA_R = 0.114, 0.587, 0.299
+
+
 def mask_luminance(cell: np.ndarray, mask: np.ndarray) -> float:
-    bgr = cell[mask > 0]
-    if bgr.size == 0:
+    """Средняя яркость пикселей под маской (быстро, без лишних копий)."""
+    px = cell[mask > 0]
+    if px.size == 0:
         return 0.0
-    return float(cv2.cvtColor(bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).mean())
+    return float(px[:, 0].mean() * _LUMA_B + px[:, 1].mean() * _LUMA_G +
+                 px[:, 2].mean() * _LUMA_R)
 
 
 # --------------------------------------------------------------------------
@@ -300,28 +310,46 @@ def _normalized_mask(mask: np.ndarray, out: int = 32) -> np.ndarray:
     return (crop > 110).astype(np.uint8) * 255
 
 
+def _template_shape(tpl_mask: np.ndarray) -> tuple:
+    """Готовит шаблон к сравнению один раз (маска + карта расстояний)."""
+    mask = _normalized_mask(tpl_mask)
+    if not mask.any():
+        return mask, np.zeros_like(mask, np.float32), 0.0
+    dist = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+    top = max(float(dist.max()), 1.0)
+    dist = dist / top
+    flat = dist.ravel()
+    flat = flat - flat.mean()
+    return mask, flat, float(np.linalg.norm(flat))
+
+
 def _match_score(cell: np.ndarray, cell_mask: np.ndarray,
-                 tpl: np.ndarray, tpl_mask: np.ndarray) -> float:
+                 tpl: np.ndarray, tpl_mask: np.ndarray,
+                 prepared: Optional[tuple] = None) -> float:
     """Похожесть формы клетки на шаблон (0..1).
 
     Сравниваются маски, растянутые по своим bounding box: так результат не
     зависит от того, нарисована фигура крупнее или мельче шаблона.
     """
     a_mask = _normalized_mask(cell_mask)
-    b_mask = _normalized_mask(tpl_mask)
-    if a_mask.sum() == 0 or b_mask.sum() == 0:
+    if a_mask.sum() == 0:
+        return 0.0
+    if prepared is None:
+        b_mask, vb, b_norm = _template_shape(tpl_mask)
+    else:
+        b_mask, vb, b_norm = prepared
+    if not b_mask.any():
         return 0.0
     inter = np.count_nonzero((a_mask > 0) & (b_mask > 0))
     union = np.count_nonzero((a_mask > 0) | (b_mask > 0))
     iou = inter / union if union else 0.0
     # корреляция distance-transform карт — чувствительна к «толщине» силуэта
     da = cv2.distanceTransform(a_mask, cv2.DIST_L2, 3)
-    db = cv2.distanceTransform(b_mask, cv2.DIST_L2, 3)
     da = da / max(float(da.max()), 1.0)
-    db = db / max(float(db.max()), 1.0)
-    va, vb = da.ravel() - da.mean(), db.ravel() - db.mean()
-    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
-    corr = float(np.sum(va * vb) / denom) if denom > 0 else 0.0
+    va = da.ravel()
+    va = va - va.mean()
+    a_norm = float(np.linalg.norm(va))
+    corr = float(np.sum(va * vb) / (a_norm * b_norm)) if a_norm > 0 and b_norm > 0 else 0.0
     return float(max(0.0, 0.6 * iou + 0.4 * corr))
 
 
@@ -335,6 +363,7 @@ class PieceClassifier:
         self.min_score = min_score
         self._luma_cache: Dict[Tuple[str, str], float] = {}
         self._hist_cache: Dict[int, np.ndarray] = {}
+        self._shape_cache: Dict[int, tuple] = {}
 
     # --- цвет ---------------------------------------------------------
     def _color_threshold(self) -> Optional[float]:
@@ -394,7 +423,11 @@ class PieceClassifier:
         best_kind, best_score = None, 0.0
         for kind, variants in self.templates.pieces.get(color, {}).items():
             for tpl, tpl_mask in variants:
-                s = _match_score(cell, mask, tpl, tpl_mask)
+                key = id(tpl_mask)
+                prepared = self._shape_cache.get(key)
+                if prepared is None:
+                    prepared = self._shape_cache[key] = _template_shape(tpl_mask)
+                s = _match_score(cell, mask, tpl, tpl_mask, prepared)
                 if s > best_score:
                     best_kind, best_score = kind, s
         if best_kind is None:
