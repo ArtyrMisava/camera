@@ -1,0 +1,68 @@
+{
+  "name": "classic",
+  "types": {
+    "black": {
+      "R": [
+        "black_R.png",
+        "black_R_1.png"
+      ],
+      "N": [
+        "black_N.png",
+        "black_N_1.png"
+      ],
+      "B": [
+        "black_B.png",
+        "black_B_1.png"
+      ],
+      "Q": [
+        "black_Q.png"
+      ],
+      "K": [
+        "black_K.png"
+      ],
+      "P": [
+        "black_P.png",
+        "black_P_1.png",
+        "black_P_2.png",
+        "black_P_3.png",
+        "black_P_4.png",
+        "black_P_5.png",
+        "black_P_6.png",
+        "black_P_7.png"
+      ]
+    },
+    "white": {
+      "R": [
+        "white_R.png",
+        "white_R_1.png"
+      ],
+      "N": [
+        "white_N.png",
+        "white_N_1.png"
+      ],
+      "B": [
+        "white_B.png",
+        "white_B_1.png"
+      ],
+      "Q": [
+        "white_Q.png"
+      ],
+      "K": [
+        "white_K.png"
+      ],
+      "P": [
+        "white_P.png",
+        "white_P_1.png",
+        "white_P_2.png",
+        "white_P_3.png",
+        "white_P_4.png",
+        "white_P_5.png",
+        "white_P_6.png",
+        "white_P_7.png"
+      ]
+    }
+  },
+  "meta": {
+    "source": "calibrated"
+  }
+}

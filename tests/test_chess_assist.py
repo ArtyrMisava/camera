@@ -1,0 +1,175 @@
+"""Тесты распознавания доски, фигур, определения очереди хода и движка."""
+
+from __future__ import annotations
+
+import random
+import unittest
+from pathlib import Path
+
+import chess
+import cv2
+import numpy as np
+
+from chess_assist.engine import BuiltinEngine, find_stockfish, make_engine
+from chess_assist.pieces import (PieceClassifier, TemplateSet, read_board,
+                                 validate_position, BoardReading)
+from chess_assist.positions import TurnTracker, move_leading_to
+from chess_assist.synth import put_on_desktop, render_position
+from chess_assist.vision import (BoardLocator, alignment_score, build_view,
+                                 checkerboard_score, find_board, warp_board)
+
+TEMPLATES = TemplateSet.load()
+
+
+def board_image(board: chess.Board, theme: int = 1, frame: bool = False,
+                perspective: bool = False, seed: int = 0) -> np.ndarray:
+    img = render_position(TEMPLATES, board, theme=theme,
+                          last_move=board.peek() if board.move_stack else None)
+    if not frame:
+        return img
+    return put_on_desktop(img, seed=seed, perspective=perspective)
+
+
+class TestBoardDetection(unittest.TestCase):
+    def test_checkerboard_score_rewards_correct_crop(self):
+        img = board_image(chess.Board())
+        size = img.shape[0]
+        quad = np.array([[0, 0], [size - 1, 0], [size - 1, size - 1], [0, size - 1]], np.float32)
+        good = checkerboard_score(warp_board(img, quad))
+        cell = size / 8.0
+        shifted = checkerboard_score(warp_board(img, quad + np.array([[cell / 2, 0]], np.float32)))
+        self.assertGreater(good, 0.8)
+        self.assertLess(shifted, 0.2, "сдвиг на полклетки не должен считаться верной доской")
+
+    def test_find_board_on_desktop(self):
+        board = chess.Board()
+        for san in ("e4", "c5", "Nf3", "d6"):
+            board.push_san(san)
+        frame = board_image(board, theme=2, frame=True)
+        view = find_board(frame)
+        self.assertIsNotNone(view)
+        self.assertGreater(view.score, 0.7)
+
+    def test_find_board_perspective(self):
+        board = chess.Board()
+        for san in ("e4", "e5", "Nf3", "Nc6", "Bb5"):
+            board.push_san(san)
+        frame = board_image(board, theme=1, frame=True, perspective=True)
+        view = find_board(frame)
+        self.assertIsNotNone(view)
+        reading = read_board(view, PieceClassifier(TEMPLATES))
+        self.assertEqual(reading.fen.split()[0], board.board_fen())
+
+    def test_locator_caches_quad(self):
+        frame = board_image(chess.Board(), frame=True)
+        loc = BoardLocator()
+        first = loc.locate(frame)
+        second = loc.locate(frame)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        np.testing.assert_allclose(first.quad, second.quad, atol=1e-3)
+
+    def test_no_board_on_plain_image(self):
+        img = np.full((300, 300, 3), 128, np.uint8)
+        self.assertIsNone(find_board(img))
+
+
+class TestPieceRecognition(unittest.TestCase):
+    def setUp(self):
+        self.classifier = PieceClassifier(TEMPLATES)
+
+    def _check(self, board: chess.Board, theme: int = 1, frame: bool = False):
+        img = board_image(board, theme=theme, frame=frame)
+        view = find_board(img) if frame else build_view(
+            img, np.array([[0, 0], [img.shape[1] - 1, 0],
+                           [img.shape[1] - 1, img.shape[0] - 1], [0, img.shape[0] - 1]], np.float32))
+        self.assertIsNotNone(view)
+        return read_board(view, self.classifier)
+
+    def test_start_position(self):
+        reading = self._check(chess.Board())
+        self.assertEqual(reading.fen.split()[0], chess.STARTING_BOARD_FEN)
+
+    def test_middlegame_positions(self):
+        rng = random.Random(11)
+        boards = []
+        while len(boards) < 3:
+            b = chess.Board()
+            for _ in range(rng.randint(10, 40)):
+                moves = list(b.legal_moves)
+                if not moves or b.is_game_over(claim_draw=False):
+                    break
+                b.push(rng.choice(moves))
+            if not b.is_game_over(claim_draw=False):
+                boards.append(b.copy())
+        for i, board in enumerate(boards):
+            reading = self._check(board, theme=i)
+            self.assertEqual(reading.fen.split()[0], board.board_fen())
+            self.assertLess(len(validate_position(reading)), 3)
+
+    def test_flipped_orientation(self):
+        """Доска «за чёрных»: та же позиция, но перевёрнутая по вертикали."""
+        board = chess.Board()
+        for san in ("e4", "e5", "Qh5", "Nc6", "Bc4", "Nf6"):
+            board.push_san(san)
+        # так клиент рисует доску, когда играешь чёрными
+        flipped = board.transform(chess.flip_vertical)
+        img = board_image(flipped)
+        view = build_view(img, np.array([[0, 0], [img.shape[1] - 1, 0],
+                                        [img.shape[1] - 1, img.shape[0] - 1],
+                                        [0, img.shape[0] - 1]], np.float32))
+        reading = read_board(view, self.classifier)                      # белые внизу кадра
+        self.assertEqual(reading.fen.split()[0], flipped.board_fen())
+        # orientation="black" возвращает позицию в обычной ориентации (белые снизу)
+        black_view = read_board(view, self.classifier, orientation="black")
+        self.assertEqual(black_view.fen.split()[0], board.board_fen())
+
+
+class TestTurnTracking(unittest.TestCase):
+    def test_turn_inferred_from_moves(self):
+        tracker = TurnTracker()
+        board = chess.Board()
+        tracker.update(board.board_fen())
+        for san in ("e4", "e5", "Nf3", "Nc6"):
+            board.push_san(san)
+            snap = tracker.update(board.board_fen())
+            self.assertEqual(snap.turn, board.turn, f"после {san}")
+            self.assertIsNotNone(snap.last_move)
+
+    def test_move_leading_to(self):
+        before = chess.Board().board_fen()
+        b = chess.Board()
+        b.push_san("e4")
+        move = move_leading_to(before, b.board_fen(), chess.WHITE)
+        self.assertEqual(move.uci(), "e2e4")
+        self.assertIsNone(move_leading_to(before, b.board_fen(), chess.BLACK))
+
+
+class TestEngine(unittest.TestCase):
+    def setUp(self):
+        self.engine = BuiltinEngine(max_depth=3)
+
+    def test_finds_mate_in_one(self):
+        a = self.engine.analyse("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", movetime=0.5)
+        self.assertEqual(a.best_move.uci(), "a1a8")
+        self.assertEqual(a.mate_in, 1)
+
+    def test_takes_free_queen(self):
+        a = self.engine.analyse("4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1", movetime=0.5)
+        self.assertEqual(a.best_move.uci(), "e4d5")
+
+    def test_finds_mate_in_two(self):
+        fen = "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1"
+        a = self.engine.analyse(fen, movetime=2.0)
+        self.assertEqual(a.best_move.uci(), "g3g6")
+        self.assertEqual(a.mate_in, 2)
+
+    def test_factory_falls_back_to_builtin(self):
+        engine = make_engine("auto")
+        self.assertIn(engine.__class__.__name__, ("BuiltinEngine", "StockfishEngine"))
+        if find_stockfish() is None:
+            self.assertIsInstance(engine, BuiltinEngine)
+
+
+if __name__ == "__main__":
+    unittest.main()

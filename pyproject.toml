@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chess-assist"
+version = "0.1.0"
+description = "Шахматный ассистент: распознаёт доску на скриншоте и подсказывает ход"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python>=4.8",
+    "python-chess>=1.9",
+    "mss>=9.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+chess-assist = "chess_assist.cli:main"
+
+[tool.setuptools]
+packages = ["chess_assist"]
+
+[tool.setuptools.package-data]
+chess_assist = ["templates/**/*.png", "templates/**/*.json"]

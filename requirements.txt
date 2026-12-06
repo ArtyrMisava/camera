@@ -1,0 +1,4 @@
+numpy>=1.24
+opencv-python>=4.8        # на сервере без GUI можно opencv-python-headless
+python-chess>=1.9
+mss>=9.0                  # захват экрана (команда watch)
