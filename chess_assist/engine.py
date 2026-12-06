@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import List, Optional
 
 import chess
-import numpy as np
 
 
 @dataclass
@@ -33,6 +32,7 @@ class Analysis:
     pv: List[chess.Move] = field(default_factory=list)
     depth: int = 0
     engine: str = ""
+    fast_mate: bool = False              # режим «выиграть как можно быстрее»
 
     @property
     def best_san(self) -> str:
@@ -57,16 +57,39 @@ class Analysis:
         return self.score_cp is not None and self.score_cp >= 150
 
 
+# Порядок предпочтения сборок Stockfish: от быстрой к универсальной.
+# Сборка с AVX2 падает (0xC0000005) на процессорах без AVX2 — поэтому
+# рядом держим запасные и при падении переключаемся на следующую.
+SF_VARIANTS = ("avx2", "bmi2", "sse41-popcnt", "vnni256", "x86-64")
+
+
 def find_stockfish() -> Optional[str]:
+    return stockfish_candidates()[0] if stockfish_candidates() else None
+
+
+def stockfish_candidates() -> List[str]:
+    """Все найденные бинарники Stockfish, от быстрой сборки к запасной."""
     env = os.environ.get("STOCKFISH_PATH")
     if env and Path(env).exists():
-        return env
+        return [env]
     root = Path(__file__).resolve().parent.parent
+    found: List[str] = []
+
+    def rank(path: str) -> int:
+        name = Path(path).name.lower()
+        for i, tag in enumerate(SF_VARIANTS):
+            if tag in name:
+                return i
+        return len(SF_VARIANTS)          # без пометки — самая универсальная
+
     for pattern in ("bin/stockfish*", "bin/*/stockfish*", "stockfish*"):
-        for p in sorted(glob.glob(str(root / pattern))):
-            if os.path.isfile(p) and os.access(p, os.X_OK):
-                return p
-    return shutil.which("stockfish") or shutil.which("stockfish.exe")
+        for p in glob.glob(str(root / pattern)):
+            if os.path.isfile(p) and os.access(p, os.X_OK) and p not in found:
+                found.append(p)
+    system = shutil.which("stockfish") or shutil.which("stockfish.exe")
+    if system and system not in found:
+        found.append(system)
+    return sorted(found, key=rank)
 
 
 # --------------------------------------------------------------------------
@@ -75,8 +98,12 @@ def find_stockfish() -> Optional[str]:
 class StockfishEngine:
     name = "Stockfish"
 
-    def __init__(self, path: str):
+    #: сколько раз перезапускать движок, прежде чем сдаться
+    restarts = 2
+
+    def __init__(self, path: str, fast_mate: bool = False):
         self.path = path
+        self.fast_mate = fast_mate
         self._engine = None
         self._board = None
 
@@ -86,7 +113,8 @@ class StockfishEngine:
             self._engine = chess.engine.SimpleEngine.popen_uci(self.path)
         return self._engine
 
-    def analyse(self, fen: str, movetime: float = 0.8, depth: Optional[int] = None) -> Analysis:
+    def _analyse_once(self, fen: str, movetime: float,
+                      depth: Optional[int]) -> Analysis:
         import chess.engine
         eng = self._ensure()
         board = chess.Board(fen)
@@ -103,7 +131,26 @@ class StockfishEngine:
                 cp = None
         return Analysis(fen=fen, best_move=move, score_cp=cp, mate_in=mate,
                         pv=list(info.get("pv", [])), depth=info.get("depth", 0),
-                        engine=f"{self.name} ({Path(self.path).name})")
+                        engine=f"{self.name} ({Path(self.path).name})",
+                        fast_mate=self.fast_mate)
+
+    def analyse(self, fen: str, movetime: float = 0.8, depth: Optional[int] = None) -> Analysis:
+        """Анализ с перезапуском движка, если тот умер.
+
+        Stockfish — обычный процесс: он может упасть (сборка не подходит
+        процессору, кончилась память). Без этой защиты исключение роняло всю
+        программу прямо посреди партии.
+        """
+        import chess.engine
+        last: Optional[Exception] = None
+        for attempt in range(self.restarts + 1):
+            try:
+                return self._analyse_once(fen, movetime, depth)
+            except chess.engine.EngineTerminatedError as e:
+                last = e
+                self.close()
+        assert last is not None
+        raise last
 
     def close(self):
         if self._engine is not None:
@@ -193,8 +240,9 @@ def evaluate(board: chess.Board) -> int:
 class BuiltinEngine:
     name = "Builtin"
 
-    def __init__(self, max_depth: int = 4):
+    def __init__(self, max_depth: int = 4, fast_mate: bool = False):
         self.max_depth = max_depth
+        self.fast_mate = fast_mate
         self.nodes = 0
 
     # --- поиск --------------------------------------------------------
@@ -211,7 +259,7 @@ class BuiltinEngine:
             if m.promotion:
                 score += 800
             if board.gives_check(m):
-                score += 50
+                score += 50 if not self.fast_mate else 400
             return -score
         return sorted(moves, key=key)
 
@@ -279,6 +327,23 @@ class BuiltinEngine:
         scored.sort(key=lambda x: -x[0])
         return scored
 
+    def _prefer(self, board: chess.Board, scored):
+        """Режим «выиграть как можно быстрее»: при равной оценке — мат короче.
+
+        ``score`` уже хранит расстояние до мата (мат в 1 больше мата в 3),
+        но между матом и «просто хорошим ходом» выбор делается по оценке.
+        Здесь же добавочно предпочитаем шах, если оценка не хуже лучшей:
+        в выигранной позиции так соперник получает меньше шансов ошибиться
+        в свою пользу.
+        """
+        if not self.fast_mate or not scored:
+            return scored
+        best = scored[0][0]
+        close = [(sc, mv) for sc, mv in scored if sc >= best - 30]
+        close.sort(key=lambda x: (not board.gives_check(x[1]),
+                                  not board.is_capture(x[1]), -x[0]))
+        return close + [x for x in scored if x not in close]
+
     def analyse(self, fen: str, movetime: float = 1.0, depth: Optional[int] = None) -> Analysis:
         board = chess.Board(fen)
         if board.is_game_over(claim_draw=False):
@@ -302,6 +367,7 @@ class BuiltinEngine:
             move = next(iter(board.legal_moves), None)
             return Analysis(fen=fen, best_move=move, engine=self.name, depth=0)
 
+        best_scored = self._prefer(board, best_scored)
         score, move = best_scored[0]
         mate = None
         cp = score
@@ -326,24 +392,76 @@ class BuiltinEngine:
             b.push(scored[0][1])
             pv.append(scored[0][1])
         return Analysis(fen=fen, best_move=move, score_cp=cp, mate_in=mate,
-                        pv=pv, depth=reached, engine=self.name)
+                        pv=pv, depth=reached, engine=self.name,
+                        fast_mate=self.fast_mate)
 
 
 # --------------------------------------------------------------------------
-def make_engine(prefer: str = "auto", depth: Optional[int] = None) -> object:
-    """Создаёт движок: 'auto' | 'stockfish' | 'builtin'."""
-    if prefer in ("auto", "stockfish"):
-        path = find_stockfish()
-        if path:
+class SafeEngine:
+    """Внешний движок с аварийным переходом на встроенный.
+
+    Stockfish — отдельный процесс и может умереть в любой момент (сборка не
+    подходит процессору, не хватило памяти). Падение посреди партии не должно
+    останавливать подсказки: сообщаем один раз и дальше считаем встроенным
+    движком, а внешний пробуем поднять заново лишь при сбросе.
+    """
+
+    def __init__(self, primary, backup):
+        self._primary = primary
+        self._backup = backup
+        self.fell_back = False
+        self.last_error = ""
+
+    @property
+    def name(self) -> str:
+        if self._primary is not None:
+            return self._primary.name
+        return self._backup.name
+
+    def analyse(self, fen: str, movetime: float = 0.8,
+                depth: Optional[int] = None) -> Analysis:
+        if self._primary is not None:
             try:
-                eng = StockfishEngine(path)
-                eng._ensure()
-                return eng
+                return self._primary.analyse(fen, movetime=movetime, depth=depth)
+            except Exception as e:          # движок умер или завис
+                self.fell_back = True
+                self.last_error = f"{type(e).__name__}: {e}"
+                try:
+                    self._primary.close()
+                except Exception:
+                    pass
+                self._primary = None
+        return self._backup.analyse(fen, movetime=movetime, depth=depth)
+
+    def close(self):
+        for eng in (self._primary, self._backup):
+            if eng is not None and hasattr(eng, "close"):
+                try:
+                    eng.close()
+                except Exception:
+                    pass
+        self._primary = None
+
+
+def make_engine(prefer: str = "auto", depth: Optional[int] = None,
+                fast_mate: bool = False) -> object:
+    """Создаёт движок: 'auto' | 'stockfish' | 'builtin'."""
+    backup = BuiltinEngine(max_depth=depth or 4, fast_mate=fast_mate)
+    if prefer in ("auto", "stockfish"):
+        for path in stockfish_candidates():
+            try:
+                eng = StockfishEngine(path, fast_mate=fast_mate)
+                eng._ensure()               # пробный запуск: сразу видно, живой ли
+                return SafeEngine(eng, backup)
             except Exception:
-                pass
+                try:
+                    eng.close()             # type: ignore[possibly-undefined]
+                except Exception:
+                    pass
         if prefer == "stockfish":
             raise RuntimeError(
-                "Stockfish не найден. Положите бинарник в ./bin/stockfish "
-                "или задайте STOCKFISH_PATH, либо используйте --engine builtin."
+                "Stockfish не найден или не запускается. Положите бинарник в "
+                "./bin/stockfish, задайте STOCKFISH_PATH, либо используйте "
+                "--engine builtin."
             )
-    return BuiltinEngine(max_depth=depth or 4)
+    return backup

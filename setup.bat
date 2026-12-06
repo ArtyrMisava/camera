@@ -44,7 +44,9 @@ if errorlevel 1 (
 
 if exist "bin\stockfish.exe" goto :attach
 echo Downloading Stockfish...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; New-Item -ItemType Directory -Force -Path 'bin' | Out-Null; $url='https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-windows-x86-64-avx2.zip'; Invoke-WebRequest -Uri $url -OutFile 'bin\sf.zip' -UseBasicParsing; Expand-Archive -Path 'bin\sf.zip' -DestinationPath 'bin\tmp' -Force; $exe = Get-ChildItem -Path 'bin\tmp' -Recurse -Filter 'stockfish*.exe' | Select-Object -First 1; if ($exe) { Copy-Item $exe.FullName -Destination 'bin\stockfish.exe' -Force }; Remove-Item -Recurse -Force 'bin\tmp','bin\sf.zip'"
+rem Three builds: avx2 is fastest but crashes on CPUs without AVX2,
+rem so the fallback builds are kept next to it (picked automatically).
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; New-Item -ItemType Directory -Force -Path 'bin' | Out-Null; foreach ($v in @('avx2','sse41-popcnt','x86-64')) { $url='https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-windows-x86-64-'+$v+'.zip'; Invoke-WebRequest -Uri $url -OutFile ('bin\sf-'+$v+'.zip') -UseBasicParsing; Expand-Archive -Path ('bin\sf-'+$v+'.zip') -DestinationPath ('bin\tmp-'+$v) -Force; $exe = Get-ChildItem -Path ('bin\tmp-'+$v) -Recurse -Filter 'stockfish*.exe' | Select-Object -First 1; if ($exe) { Copy-Item $exe.FullName -Destination ('bin\stockfish-'+$v+'.exe') -Force }; Remove-Item -Recurse -Force ('bin\tmp-'+$v),('bin\sf-'+$v+'.zip') }; if (Test-Path 'bin\stockfish-avx2.exe') { Copy-Item 'bin\stockfish-avx2.exe' -Destination 'bin\stockfish.exe' -Force }"
 if exist "bin\stockfish.exe" (echo Stockfish ready.) else (echo [!] Stockfish not downloaded - built-in engine will be used.)
 
 :attach

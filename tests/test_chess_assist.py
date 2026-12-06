@@ -10,7 +10,8 @@ import chess
 import cv2
 import numpy as np
 
-from chess_assist.engine import BuiltinEngine, find_stockfish, make_engine
+from chess_assist.engine import (Analysis, BuiltinEngine, find_stockfish,
+                                 make_engine)
 from chess_assist.pieces import (PieceClassifier, TemplateSet, read_board,
                                  validate_position, BoardReading)
 from chess_assist.positions import TurnTracker, move_leading_to
@@ -282,13 +283,158 @@ class TestEngine(unittest.TestCase):
 
     def test_factory_falls_back_to_builtin(self):
         engine = make_engine("auto")
-        self.assertIn(engine.__class__.__name__, ("BuiltinEngine", "StockfishEngine"))
+        self.assertIn(engine.__class__.__name__,
+                      ("BuiltinEngine", "StockfishEngine", "SafeEngine"))
         if find_stockfish() is None:
             self.assertIsInstance(engine, BuiltinEngine)
+
+    def test_dead_engine_switches_to_builtin(self):
+        """Упавший Stockfish не роняет программу: подсказки идут встроенным."""
+        from chess_assist.engine import SafeEngine
+
+        class Dead:
+            name = "Dead"
+
+            def __init__(self):
+                self.calls = 0
+
+            def analyse(self, fen, movetime=1.0, depth=None):
+                self.calls += 1
+                raise RuntimeError("engine process died unexpectedly")
+
+            def close(self):
+                pass
+
+        dead, backup = Dead(), BuiltinEngine(max_depth=2)
+        engine = SafeEngine(dead, backup)
+        a = engine.analyse("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", movetime=0.5)
+        self.assertTrue(engine.fell_back)
+        self.assertEqual(a.best_move.uci(), "a1a8")
+        self.assertEqual(dead.calls, 1)        # второй раз уже не дёргаем
+        engine.analyse("4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1", movetime=0.3)
+        self.assertEqual(dead.calls, 1)
+
+    def test_stockfish_restarts_after_crash(self):
+        """Движок перезапускается, если процесс умер, — и отвечает."""
+        import chess.engine as ce
+        from chess_assist.engine import StockfishEngine
+
+        class Flaky(StockfishEngine):
+            def __init__(self):
+                super().__init__("nope")
+                self.runs = 0
+
+            def _ensure(self):
+                return None
+
+            def _analyse_once(self, fen, movetime, depth):
+                self.runs += 1
+                if self.runs == 1:
+                    raise ce.EngineTerminatedError("engine process died")
+                return Analysis(fen=fen, best_move=chess.Move.from_uci("a1a8"),
+                                mate_in=1, depth=1)
+
+        eng = Flaky()
+        a = eng.analyse("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", movetime=0.5)
+        self.assertEqual(eng.runs, 2)
+        self.assertEqual(a.best_move.uci(), "a1a8")
+
+    def test_win_fast_prefers_shortest_mate(self):
+        """Режим «выиграть как можно быстрее» выбирает мат в 1, а не в 2."""
+        fen = "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1"
+        plain = BuiltinEngine(max_depth=3).analyse(fen, movetime=0.5)
+        fast = BuiltinEngine(max_depth=3, fast_mate=True).analyse(fen, movetime=0.5)
+        self.assertEqual(plain.mate_in, 1)
+        self.assertEqual(fast.mate_in, 1)
+        self.assertTrue(fast.fast_mate)
+
+    def test_win_fast_prefers_check_among_equal_moves(self):
+        """Из равных по оценке ходов режим берёт шах, а не размен."""
+        fen = "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1"
+        board = chess.Board(fen)
+        quiet = chess.Move.from_uci("a1a2")
+        check = chess.Move.from_uci("a1a8")
+        scored = [(0, quiet), (0, check)]          # оценки равны
+        plain = BuiltinEngine(max_depth=2)._prefer(board, scored)
+        fast = BuiltinEngine(max_depth=2, fast_mate=True)._prefer(board, scored)
+        self.assertEqual(plain[0][1], quiet)       # без режима порядок не меняем
+        self.assertEqual(fast[0][1], check)
+
+    def test_win_fast_keeps_mat_distance(self):
+        """Режим не ломает поиск: мат в 2 так и остаётся матом в 2."""
+        fen = "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1"
+        a = BuiltinEngine(max_depth=4, fast_mate=True).analyse(fen, movetime=3.0)
+        self.assertEqual(a.mate_in, 2)
+        self.assertEqual(a.best_move.uci(), "g3g6")
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAssistantResilience(unittest.TestCase):
+    """Сбои движка и кадров не должны останавливать подсказки."""
+
+    def _assistant(self, engine):
+        from chess_assist.cli import ChessAssistant
+        a = ChessAssistant.__new__(ChessAssistant)
+        from chess_assist.pieces import PieceClassifier
+        a.templates = TEMPLATES
+        a.classifier = PieceClassifier(TEMPLATES)
+        a.fast_mate = False
+        a.engine = engine
+        a.engine_error = ""
+        a.movetime = 0.3
+        a.player = "white"
+        a.flip = False
+        from chess_assist.positions import TurnTracker
+        a.tracker = TurnTracker(default_turn=chess.WHITE)
+        a.locator = BoardLocator()
+        a._analysis = None
+        return a
+
+    def test_step_survives_engine_crash(self):
+        class Boom:
+            name = "Boom"
+
+            def analyse(self, fen, movetime=1.0, depth=None):
+                raise RuntimeError("engine process died unexpectedly")
+
+        a = self._assistant(Boom())
+        board = chess.Board()
+        for san in ("e4", "c5"):
+            board.push_san(san)
+        frame = put_on_desktop(render_position(TEMPLATES, board), seed=0)
+        res = a.step(frame)
+        self.assertIsNotNone(res)                    # кадр обработан
+        self.assertIsNone(res["analysis"].best_move)  # подсказки нет...
+        self.assertIn("недоступен", res["label"])     # ...и это сказано словами
+        self.assertIn("RuntimeError", a.engine_error)
+
+    def test_engine_recovers_on_next_frame(self):
+        """После падения следующий кадр снова считается (движок поднялся)."""
+        from chess_assist.engine import SafeEngine
+
+        class Once:
+            name = "Once"
+
+            def __init__(self):
+                self.n = 0
+
+            def analyse(self, fen, movetime=1.0, depth=None):
+                self.n += 1
+                if self.n == 1:
+                    raise RuntimeError("boom")
+                return Analysis(fen=fen, best_move=chess.Move.from_uci("e2e4"))
+
+            def close(self):
+                pass
+
+        a = self._assistant(SafeEngine(Once(), BuiltinEngine(max_depth=2)))
+        frame = put_on_desktop(render_position(TEMPLATES, chess.Board()), seed=0)
+        res = a.step(frame)
+        self.assertIsNotNone(res["analysis"].best_move)
+        self.assertEqual(a.engine_error, "")
 
 
 class TestWindowPicking(unittest.TestCase):

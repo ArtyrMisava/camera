@@ -57,7 +57,9 @@ rem ---------- Stockfish (optional, but much stronger) ----------
 if exist "bin\stockfish.exe" goto :menu
 echo.
 echo Downloading Stockfish engine (about 40 MB, only once)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; New-Item -ItemType Directory -Force -Path 'bin' | Out-Null; $url='https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-windows-x86-64-avx2.zip'; Invoke-WebRequest -Uri $url -OutFile 'bin\sf.zip' -UseBasicParsing; Expand-Archive -Path 'bin\sf.zip' -DestinationPath 'bin\tmp' -Force; $exe = Get-ChildItem -Path 'bin\tmp' -Recurse -Filter 'stockfish*.exe' | Select-Object -First 1; if ($exe) { Copy-Item $exe.FullName -Destination 'bin\stockfish.exe' -Force }; Remove-Item -Recurse -Force 'bin\tmp','bin\sf.zip'"
+rem Three builds are downloaded: avx2 is fastest, but it crashes on CPUs
+rem without AVX2. The program then picks the next build automatically.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; New-Item -ItemType Directory -Force -Path 'bin' | Out-Null; foreach ($v in @('avx2','sse41-popcnt','x86-64')) { $url='https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-windows-x86-64-'+$v+'.zip'; Invoke-WebRequest -Uri $url -OutFile ('bin\sf-'+$v+'.zip') -UseBasicParsing; Expand-Archive -Path ('bin\sf-'+$v+'.zip') -DestinationPath ('bin\tmp-'+$v) -Force; $exe = Get-ChildItem -Path ('bin\tmp-'+$v) -Recurse -Filter 'stockfish*.exe' | Select-Object -First 1; if ($exe) { Copy-Item $exe.FullName -Destination ('bin\stockfish-'+$v+'.exe') -Force }; Remove-Item -Recurse -Force ('bin\tmp-'+$v),('bin\sf-'+$v+'.zip') }; if (Test-Path 'bin\stockfish-avx2.exe') { Copy-Item 'bin\stockfish-avx2.exe' -Destination 'bin\stockfish.exe' -Force }"
 if exist "bin\stockfish.exe" echo Stockfish ready.
 
 :menu
@@ -67,29 +69,34 @@ echo   CHESS-ASSIST - move hints for a chess window
 echo ============================================================
 echo   1. I play white   (normal board)
 echo   2. I play black   (board flipped)
-echo   3. Choose game window / remember it
-echo   4. Exit
+echo   3. I play white   - win as fast as possible
+echo   4. I play black   - win as fast as possible
+echo   5. Choose game window / remember it
+echo   6. Exit
 echo ============================================================
 set "CHOICE="
 set /p "CHOICE=Number [1]: "
 if "%CHOICE%"=="" set "CHOICE=1"
 
-if "%CHOICE%"=="4" exit /b 0
-if "%CHOICE%"=="3" goto :attach
+if "%CHOICE%"=="6" exit /b 0
+if "%CHOICE%"=="5" goto :attach
 
 set "SIDE=white"
+set "FAST="
 if "%CHOICE%"=="2" set "SIDE=black"
+if "%CHOICE%"=="3" set "FAST=--win-fast"
+if "%CHOICE%"=="4" (set "SIDE=black" & set "FAST=--win-fast")
 
 echo.
 echo A hint window will open. In it:
 echo    q - quit   f - freeze frame   s - save snapshot   r - reset history
 echo If the board is not found, pick menu item 3 and choose the game window.
 echo.
-"%PYEXE%" -m chess_assist watch --source window --player %SIDE%
+"%PYEXE%" -m chess_assist watch --source window --player %SIDE% %FAST%
 if errorlevel 1 (
     echo.
     echo [!] The program stopped with an error. If no window was chosen,
-    echo     run menu item 3 and pick the chess window.
+    echo     run menu item 5 and pick the chess window.
     pause
 )
 endlocal

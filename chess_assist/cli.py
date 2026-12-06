@@ -156,12 +156,14 @@ class ClipboardSource(Source):
 class ChessAssistant:
     def __init__(self, templates: Path = DEFAULT_TEMPLATES, engine: str = "auto",
                  depth: Optional[int] = None, movetime: float = 1.0,
-                 player: str = "white", flip: bool = False):
+                 player: str = "white", flip: bool = False, fast_mate: bool = False):
         self.templates = TemplateSet.load(templates)
         if not self.templates:
             raise SystemExit(f"Шаблоны фигур не найдены в {templates}")
         self.classifier = PieceClassifier(self.templates)
-        self.engine = make_engine(engine, depth=depth)
+        self.fast_mate = fast_mate
+        self.engine = make_engine(engine, depth=depth, fast_mate=fast_mate)
+        self.engine_error = ""
         self.movetime = movetime
         self.player = player
         self.flip = flip
@@ -181,11 +183,19 @@ class ChessAssistant:
 
     # -- анализ ------------------------------------------------------
     def analyse(self, fen: str) -> Analysis:
-        key = (fen, self.movetime, self.engine.__class__.__name__)
+        key = (fen, self.movetime, self.engine.name)
         if self._analysis is not None and getattr(self, "_key", None) == key:
             return self._analysis
-        self._analysis = self.engine.analyse(fen, movetime=self.movetime)
-        self._key = key
+        try:
+            self._analysis = self.engine.analyse(fen, movetime=self.movetime)
+            self.engine_error = ""          # движок ожил (например, перезапустился)
+        except Exception as e:
+            # движок умер насовсем (не помог ни перезапуск, ни запасной) —
+            # не роняем партию, а показываем это в подсказке
+            self.engine_error = f"{type(e).__name__}: {e}"
+            self._analysis = Analysis(fen=fen, best_move=None,
+                                      engine=self.engine.name)
+        self._key = key if not self.engine_error else None
         return self._analysis
 
     def hint_for(self, snap: Snapshot) -> Analysis:
@@ -220,6 +230,10 @@ class ChessAssistant:
         label = f"{side_ru}: {analysis.best_san}  [{analysis.score_text}]"
         if not my_turn:
             label = f"Ответ соперника (не ваш ход): {analysis.best_san}"
+        if analysis.mate_in is not None and analysis.mate_in > 0:
+            label = f"Мат в {analysis.mate_in}: {analysis.best_san}"
+        if analysis.best_move is None:
+            label = "Движок недоступен — перезапустите программу"
         annotated = overlay_moves(frame, view.quad,
                                   analysis.best_move.uci() if analysis.best_move else None,
                                   arrow=arrow, label=label,
@@ -382,7 +396,8 @@ def cmd_analyze(args) -> int:
         frame = frame[y:y + h, x:x + w]
 
     assistant = ChessAssistant(templates=templates, engine=args.engine, depth=args.depth,
-                               movetime=args.movetime, player=args.player, flip=args.flip)
+                               movetime=args.movetime, player=args.player, flip=args.flip,
+                               fast_mate=getattr(args, "win_fast", False))
     t0 = time.time()
     try:
         res = assistant.step(frame, quad=quad, arrow=not args.no_arrows)
@@ -421,7 +436,8 @@ def cmd_fen(args) -> int:
     templates = TemplateSet.load(tpl)
     classifier = PieceClassifier(templates) if templates else None
 
-    eng = make_engine(args.engine, depth=args.depth)
+    eng = make_engine(args.engine, depth=args.depth,
+                      fast_mate=getattr(args, "win_fast", False))
     t0 = time.time()
     try:
         a = eng.analyse(args.fen, movetime=args.movetime)
@@ -625,7 +641,8 @@ def cmd_watch(args) -> int:
         src = ScreenSource(region, args.monitor)
 
     assistant = ChessAssistant(templates=templates, engine=args.engine, depth=args.depth,
-                               movetime=args.movetime, player=args.player, flip=args.flip)
+                               movetime=args.movetime, player=args.player, flip=args.flip,
+                               fast_mate=getattr(args, "win_fast", False))
 
     # превью ставим рядом с окном игры
     preview_pos: Optional[Tuple[int, int]] = None
@@ -645,7 +662,15 @@ def cmd_watch(args) -> int:
     misses = 0
     try:
         while True:
-            frame = frozen if frozen is not None else src.grab()
+            try:
+                frame = frozen if frozen is not None else src.grab()
+            except Exception as e:          # окно закрыли/перетащили во время снимка
+                if args.once:
+                    print(f"Не удалось снять кадр: {e}", file=sys.stderr)
+                    break
+                print(f"Кадр не получен ({type(e).__name__}) — пробую снова...", end="\r")
+                time.sleep(0.5)
+                continue
             if not method_reported:
                 method_reported = True
                 method = getattr(src, "last_method", "")
@@ -678,7 +703,12 @@ def cmd_watch(args) -> int:
                     break
                 continue
             last_attempt = now
-            res = assistant.step(frame, arrow=not args.no_arrows)
+            try:
+                res = assistant.step(frame, arrow=not args.no_arrows)
+            except Exception as e:
+                # один плохой кадр не должен закрывать программу посреди партии
+                print(f"\nСбой обработки кадра: {type(e).__name__}: {e}", file=sys.stderr)
+                res = None
             if res is None:
                 disp = _keyboard_hint(frame, MISS_TEXT)
                 misses += 1
@@ -692,6 +722,12 @@ def cmd_watch(args) -> int:
                 disp = res["annotated"]
                 misses = 0
                 now = time.time()
+                if getattr(assistant.engine, "fell_back", False) and \
+                        not getattr(assistant, "_fallback_reported", False):
+                    assistant._fallback_reported = True
+                    print(f"\n[!] Stockfish упал ({assistant.engine.last_error}). "
+                          "Считаю встроенным движком — подсказки слабее, "
+                          "но программа работает.\n", file=sys.stderr)
                 if now - last_print > 1.0:
                     side = "белые" if res["snapshot"].turn else "чёрные"
                     print(f"{res['fen']}  ->  {res['analysis'].best_san} "
@@ -789,6 +825,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="какой стороной играем (по умолчанию — из настроек)")
         sp.add_argument("--flip", action="store_true", help="доска перевёрнута (играем чёрными)")
         sp.add_argument("--no-arrows", action="store_true", help="без стрелки, только подсветка")
+        sp.add_argument("--win-fast", action="store_true",
+                        help="играть на мат как можно быстрее: при равной оценке "
+                             "выбирает самый быстрый мат и шахи")
 
     a = sub.add_parser("analyze", help="разобрать картинку/скриншот")
     a.add_argument("image", nargs="?", help="файл со скриншотом")
