@@ -41,6 +41,8 @@ from .pieces import (BoardReading, PieceClassifier, TemplateSet, read_board,
 from .positions import Snapshot, TurnTracker
 from .vision import (BoardLocator, BoardView, build_view, find_board,
                      quad_from_box)
+from .window import (IS_WINDOWS, WindowInfo, WindowSource, find_window,
+                     list_windows, pick_window, place_beside)
 
 DEFAULT_TEMPLATES = Path(__file__).with_name("templates") / "classic"
 
@@ -368,37 +370,207 @@ def cmd_fen(args) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# выбор окна игры (Windows)
+# --------------------------------------------------------------------------
+CONFIG_DIR = Path.home() / ".chess-assist"
+
+
+def config_path() -> Path:
+    return CONFIG_DIR / "config.json"
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(config_path().read_text("utf-8"))
+    except Exception:
+        return {}
+
+
+def save_config(data: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    config_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+
+
+def open_window_source(title: Optional[str], interactive: bool = True,
+                       saved: Optional[dict] = None) -> Tuple[Optional[Source], Optional[WindowInfo]]:
+    """Подбирает окно с игрой: по сохранённому выбору, по заголовку или спрашивает."""
+    if not IS_WINDOWS:
+        print("Выбор окна доступен только на Windows. "
+              "На других ОС используйте --region X,Y,W,H.", file=sys.stderr)
+        return None, None
+
+    windows = list_windows()
+    if not windows:
+        print("Не вижу ни одного окна. Откройте игру и запустите снова.", file=sys.stderr)
+        return None, None
+
+    chosen: Optional[WindowInfo] = None
+    if title:
+        chosen = find_window(title, windows)
+        if chosen is None:
+            print(f"Окно с заголовком «{title}» не найдено — выберите вручную.")
+    if chosen is None and saved and saved.get("title"):
+        chosen = find_window(saved["title"], windows)
+        if chosen is not None:
+            print(f"Окно из прошлого запуска найдено: {chosen}")
+    if chosen is None and interactive:
+        chosen = pick_window(windows)
+    if chosen is None:
+        return None, None
+
+    print(f"Следим за окном: {chosen}")
+    return WindowSource(chosen), chosen
+
+
+def check_frame(src: "WindowSource") -> None:
+    """Проверяет, что в окне видна доска, и печатает понятную подсказку."""
+    frame = src.grab()
+    if frame is None:
+        print("Окно свёрнуто — разверните его на время игры.")
+        return
+    templates = TemplateSet.load()
+    if not templates:
+        return
+    view = find_board(frame)
+    if view is None:
+        print("В окне пока не видно доски целиком. Разверните игру так, "
+              "чтобы доска была видна полностью, или выберите другое окно (пункт 3).")
+        return
+    reading = read_board(view, PieceClassifier(templates))
+    problems = validate_position(reading)
+    print(f"Доска найдена (уверенность {view.score:.2f}). "
+          f"Клетки прочитаны на {reading.confidence:.2f}.")
+    if problems:
+        print("Проверьте позицию: " + "; ".join(problems))
+
+
+def cmd_attach(args) -> int:
+    """Запомнить окно игры, чтобы следующие запуски стартовали сразу."""
+    saved = load_config()
+    src, window = open_window_source(args.title, interactive=True, saved=saved)
+    if window is None:
+        return 2
+    src.close()
+
+    config = load_config()
+    config["window_title"] = window.title
+    if args.player:
+        config["player"] = args.player
+    save_config(config)
+
+    frame = None
+    try:
+        src2 = WindowSource(window)
+        frame = src2.grab()
+        src2.close()
+    except Exception:
+        pass
+    if frame is not None:
+        view = find_board(frame)
+        if view is None:
+            print("Окно запомнено, но доска в нём сейчас не находится: "
+                  "разверните игру на весь экран на время игры.")
+        else:
+            reading = read_board(view, PieceClassifier(TemplateSet.load()))
+            print(f"Доска найдена, уверенность {view.score:.2f}. "
+                  f"Клетки распознаны с уверенностью {reading.confidence:.2f}.")
+            print(reading)
+    print(f"\nГотово. Настройки сохранены в {config_path()}")
+    print("Теперь просто запускайте start.bat — окно подхватится автоматически.")
+    return 0
+
+
+def _keyboard_hint(frame: np.ndarray, text: str = "Board not found") -> np.ndarray:
+    out = frame.copy()
+    cv2.putText(out, text, (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+    return out
+
+
 def cmd_watch(args) -> int:
     region = parse_region(args.region)
     templates = Path(args.templates) if args.templates else DEFAULT_TEMPLATES
+    config = load_config()
+    # сторона по умолчанию берётся из настроек (её задаёт attach / меню запуска)
+    if args.player is None:
+        args.player = config.get("player", "white")
+    if args.player not in ("white", "black"):
+        args.player = "white"
 
-    if args.source == "screen":
-        src: Source = ScreenSource(region, args.monitor)
-    else:
+    window: Optional[WindowInfo] = None
+    src: Optional[Source] = None
+
+    if args.source == "window":
+        if args.title:
+            win = find_window(args.title)
+        else:
+            win = find_window(config["window_title"]) if config.get("window_title") else None
+        if win is not None:
+            window, src = win, WindowSource(win)
+            print(f"Окно: {window}")
+        else:
+            if args.title and not args.interactive:
+                print(f"Окно «{args.title}» не найдено.", file=sys.stderr)
+                return 2
+            src, window = open_window_source(args.title, interactive=args.interactive,
+                                             saved=config)
+            if src is None:
+                print("Окно не выбрано — выход.", file=sys.stderr)
+                return 2
+            config["window_title"] = window.title
+            save_config(config)
+            try:
+                check_frame(src)      # type: ignore[arg-type]
+            except Exception:
+                pass
+    elif args.source == "file":
         src = FileSource(args.image or "")
+    else:
+        src = ScreenSource(region, args.monitor)
 
     assistant = ChessAssistant(templates=templates, engine=args.engine, depth=args.depth,
                                movetime=args.movetime, player=args.player, flip=args.flip)
-    print("q/Esc — выход, f — заморозить, s — сохранить, r — сброс, [ ] — очередь хода")
+
+    # превью ставим рядом с окном игры, чтобы не закрывать доску
+    preview_pos: Optional[Tuple[int, int]] = None
+    if window is not None and hasattr(src, "screen_rect") and src.screen_rect:
+        rect = src.screen_rect
+        preview_pos = place_beside(rect, (rect[2], rect[3] + 40))
+
+    print("\nq/Esc — выход, f — заморозить, s — сохранить кадр, r — сброс.")
+    print(f"Играем за {'белых' if args.player == 'white' else 'чёрных'}. "
+          f"Движок: {assistant.engine.name}.")
     last_print = 0.0
     frozen: Optional[np.ndarray] = None
     res = None
+    misses = 0
     try:
         while True:
             frame = frozen if frozen is not None else src.grab()
             if frame is None:
-                break
+                if frozen is not None:
+                    break
+                if args.once:
+                    print("Кадр не получен: окно свёрнуто или закрыто.")
+                    break
+                if hasattr(src, "alive") and not src.alive:
+                    print("\nОкно игры закрыто — выхожу.")
+                    break
+                print("Окно свёрнуто или недоступно — жду...", end="\r")
+                time.sleep(0.5)
+                continue
             res = assistant.step(frame, arrow=not args.no_arrows)
-            disp = res["annotated"] if res else frame.copy()
             if res is None:
-                cv2.putText(disp, "Board not found", (12, 32), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.9, (0, 0, 255), 2)
+                disp = _keyboard_hint(frame, "Доска не найдена — видно ли её целиком?")
+                misses += 1
             else:
+                disp = res["annotated"]
+                misses = 0
                 now = time.time()
                 if now - last_print > 1.0:
+                    side = "белые" if res["snapshot"].turn else "чёрные"
                     print(f"{res['fen']}  ->  {res['analysis'].best_san} "
-                          f"[{res['analysis'].score_text}]  "
-                          f"({'white' if res['snapshot'].turn else 'black'})")
+                          f"[{res['analysis'].score_text}]  ход: {side}          ")
                     last_print = now
 
             if args.no_window:
@@ -408,6 +580,9 @@ def cmd_watch(args) -> int:
                 continue
 
             cv2.imshow("chess-assist", disp)
+            if preview_pos is not None:
+                cv2.moveWindow("chess-assist", preview_pos[0], preview_pos[1])
+                preview_pos = None
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
@@ -478,13 +653,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    def common(sp: argparse.ArgumentParser) -> None:
+    def common(sp: argparse.ArgumentParser, default_player: Optional[str] = "white") -> None:
         sp.add_argument("--templates", help="папка с шаблонами фигур")
         sp.add_argument("--engine", default="auto", choices=["auto", "stockfish", "builtin"])
         sp.add_argument("--depth", type=int, default=None, help="глубина поиска (builtin)")
         sp.add_argument("--movetime", type=float, default=1.0, help="секунд на анализ")
-        sp.add_argument("--player", default="white", choices=["white", "black"],
-                        help="какой стороной играем")
+        sp.add_argument("--player", default=default_player, choices=["white", "black"],
+                        help="какой стороной играем (по умолчанию — из настроек)")
         sp.add_argument("--flip", action="store_true", help="доска перевёрнута (играем чёрными)")
         sp.add_argument("--no-arrows", action="store_true", help="без стрелки, только подсветка")
 
@@ -498,16 +673,26 @@ def build_parser() -> argparse.ArgumentParser:
     common(a)
     a.set_defaults(func=cmd_analyze)
 
-    w = sub.add_parser("watch", help="следить за экраном и подсказывать в реальном времени")
+    w = sub.add_parser("watch", help="следить за окном игры и подсказывать в реальном времени")
     w.add_argument("image", nargs="?", help="файл (если --source file)")
-    w.add_argument("--source", default="screen", choices=["screen", "file"])
-    w.add_argument("--region", help="X,Y,ШИРИНА,ВЫСОТА — область доски")
+    w.add_argument("--source", default="window", choices=["window", "screen", "file"],
+                   help="window — выбранное окно игры (Windows), screen — область экрана")
+    w.add_argument("--title", help="часть заголовка окна игры")
+    w.add_argument("--no-interactive", dest="interactive", action="store_false",
+                   help="не спрашивать окно, если оно не найдено")
+    w.add_argument("--region", help="X,Y,ШИРИНА,ВЫСОТА — область доски (для --source screen)")
     w.add_argument("--monitor", type=int, default=1)
     w.add_argument("--interval", type=float, default=0.3, help="пауза между кадрами, c")
     w.add_argument("--once", action="store_true", help="обработать один кадр")
-    w.add_argument("--no-window", action="store_true", help="без окна (только консоль)")
-    common(w)
+    w.add_argument("--no-window", action="store_true", help="без окна превью (только консоль)")
+    common(w, default_player=None)
     w.set_defaults(func=cmd_watch)
+
+    at = sub.add_parser("attach", help="выбрать и запомнить окно игры (Windows)")
+    at.add_argument("--title", help="часть заголовка окна игры")
+    at.add_argument("--player", default=None, choices=["white", "black"],
+                    help="какой стороной играем")
+    at.set_defaults(func=cmd_attach)
 
     f = sub.add_parser("fen", help="подсказать ход для позиции по FEN")
     f.add_argument("fen")

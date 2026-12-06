@@ -173,3 +173,42 @@ class TestEngine(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWindowPicking(unittest.TestCase):
+    """Логика выбора окна: без Windows проверяем разбор списка и заголовков."""
+
+    def test_find_window_by_title(self):
+        from chess_assist.window import WindowInfo, find_window
+        windows = [
+            WindowInfo(hwnd=1, title="Chess.com - Mozilla Firefox", x=0, y=0, w=1200, h=900),
+            WindowInfo(hwnd=2, title="Блокнот", x=0, y=0, w=600, h=400),
+        ]
+        self.assertEqual(find_window("firefox", windows).hwnd, 1)
+        self.assertEqual(find_window("Chess.com", windows).hwnd, 1)
+        self.assertIsNone(find_window("discord", windows))
+
+    def test_pick_window_by_number_and_title(self):
+        from chess_assist.window import WindowInfo, pick_window
+        windows = [
+            WindowInfo(hwnd=10, title="Lichess", x=0, y=0, w=900, h=900),
+            WindowInfo(hwnd=11, title="Steam", x=0, y=0, w=800, h=600),
+        ]
+        answers = iter(["2"])
+        self.assertEqual(pick_window(windows, input_fn=lambda _p: next(answers)).hwnd, 11)
+        answers = iter(["lichess"])
+        self.assertEqual(pick_window(windows, input_fn=lambda _p: next(answers)).hwnd, 10)
+        answers = iter(["", ""])
+        self.assertEqual(pick_window(windows, input_fn=lambda _p: next(answers)).hwnd, 10)
+
+    def test_pick_window_retries_on_bad_input(self):
+        from chess_assist.window import WindowInfo, pick_window
+        windows = [WindowInfo(hwnd=1, title="Board", x=0, y=0, w=500, h=500)]
+        answers = iter(["99", "абракадабра", "1"])
+        self.assertEqual(pick_window(windows, input_fn=lambda _p: next(answers)).hwnd, 1)
+
+    def test_place_beside_keeps_window_on_screen(self):
+        from chess_assist.window import place_beside
+        x, y = place_beside((100, 100, 800, 800), (400, 300))
+        self.assertGreaterEqual(x, 0)
+        self.assertGreaterEqual(y, 0)
