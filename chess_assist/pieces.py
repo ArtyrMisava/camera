@@ -117,19 +117,17 @@ def is_highlight(cell: np.ndarray, mask: np.ndarray) -> bool:
     """Похоже ли «пятно» в клетке на подсветку хода, а не на фигуру.
 
     Клиенты (chess.com, lichess) показывают последний ход заливкой клетки и
-    стрелкой в цвет темы. Такая заливка полупрозрачная и ровная: она цветнее
-    поля, но внутри неё нет светотени. У фигуры наоборот — либо цвет
-    не такой, как у поля, либо внутри есть контур и тени. По этим двум
-    признакам заливка и стрелка отличаются от фигуры с большим запасом.
+    стрелкой в цвет темы. Такая заливка полупрозрачная и ровная: она
+    отличается от поля по цвету, но внутри неё нет светотени, а сама она
+    редко занимает больше половины клетки. У фигуры наоборот — внутри есть
+    контур и тени. По этим двум признакам заливка и стрелка отличаются от
+    фигуры с большим запасом.
     """
     h, w = mask.shape[:2]
     area = float(np.count_nonzero(mask)) / float(h * w)
-    if area < EMPTY_AREA_RATIO or area > 0.85:
+    if area < EMPTY_AREA_RATIO or area > 0.6:
         return False
-    px = cell[mask > 0]
-    if len(px) < 40:
-        return False
-    if area > 0.6:
+    if np.count_nonzero(mask) < 40:
         return False
     bg = background_color(cell)
     return _flatness(cell, mask, bg) < 0.33
@@ -425,6 +423,46 @@ class BoardReading:
         return "\n".join(rows)
 
 
+def _tint_shift(view, row: int, col: int, bgs) -> np.ndarray:
+    """Насколько цвет поля в клетке уехал из-за подсветки хода."""
+    neighbours = [bgs[r][c] for r, c in
+                  ((row - 1, col - 1), (row - 1, col + 1),
+                   (row + 1, col - 1), (row + 1, col + 1))
+                  if 0 <= r < 8 and 0 <= c < 8]
+    if not neighbours:
+        return np.zeros(3, np.float32)
+    same = np.median(np.array(neighbours, np.float32), axis=0)
+    return same - bgs[row][col]
+
+
+def _fix_tinted(grid: List[List[CellResult]], view, classifier) -> None:
+    """Перекрашивает фигуры, стоящие на подсвеченных клетках.
+
+    Клиенты подсвечивают последний ход полупрозрачной заливкой: цвет поля
+    в такой клетке уезжает, и вместе с ним «уезжает» цвет фигуры на ней —
+    чёрный конь читается как белый. Заливка лежит только на своей клетке,
+    поэтому по соседям по диагонали (они всегда другого цвета поля) видно,
+    насколько клетка смещена по цвету, и это смещение можно отыграть.
+    """
+    from .vision import BoardView
+
+    assert isinstance(view, BoardView)
+    bgs = [[background_color(view.cells[r][c]) for c in range(8)] for r in range(8)]
+    for r in range(8):
+        for c in range(8):
+            cell_res = grid[r][c]
+            if cell_res.piece is None:
+                continue
+            shift = _tint_shift(view, r, c, bgs)
+            if float(np.linalg.norm(shift)) < 25.0:
+                continue
+            neutral = np.clip(view.cells[r][c].astype(np.float32) + shift, 0, 255)
+            fixed = classifier.classify(neutral.astype(np.uint8))
+            if fixed.piece == cell_res.piece and fixed.color != cell_res.color \
+                    and fixed.score >= 0.8:
+                grid[r][c] = fixed
+
+
 def read_board(view, classifier: PieceClassifier,
                orientation: str = "white") -> BoardReading:
     """Распознаёт все 64 клетки и собирает FEN.
@@ -441,6 +479,7 @@ def read_board(view, classifier: PieceClassifier,
         for col in range(8):
             line.append(classifier.classify(view.cells[row][col]))
         grid.append(line)
+    _fix_tinted(grid, view, classifier)
     if orientation == "black":
         # кадр «за чёрных»: старшая горизонталь сверху, файлы h..a слева направо
         grid = [list(row) for row in reversed(grid)]

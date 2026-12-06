@@ -146,6 +146,24 @@ class TestBoardDetection(unittest.TestCase):
         reading = read_board(view, PieceClassifier(TEMPLATES))
         self.assertEqual(reading.fen.split()[0], board.board_fen())
 
+    def test_tinted_square_keeps_piece_colour(self):
+        """Заливка последнего хода не перекрашивает фигуру на клетке."""
+        from chess_assist.pieces import PieceClassifier, TemplateSet
+        board = chess.Board()
+        for san in ("e4", "c5", "Nf3"):
+            board.push_san(san)
+        img = render_position(TEMPLATES, board, theme=1, cell=88)
+        # chess.com красит клетку «откуда» жёлтым — вместе с конём на b8
+        x0, y0, size = 88 + 6, 6, 76
+        patch = img[y0:y0 + size, x0:x0 + size].astype(np.int16)
+        tint = np.array([70, 200, 190], np.int16)
+        img[y0:y0 + size, x0:x0 + size] = np.clip(
+            patch * 0.6 + tint * 0.4, 0, 255).astype(np.uint8)
+        view = find_board(put_on_desktop(img, seed=0))
+        self.assertIsNotNone(view)
+        reading = read_board(view, PieceClassifier(TEMPLATES))
+        self.assertEqual(reading.fen.split()[0], board.board_fen())
+
     def test_no_board_on_plain_image(self):
         img = np.full((300, 300, 3), 128, np.uint8)
         self.assertIsNone(find_board(img))
