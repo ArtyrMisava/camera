@@ -627,8 +627,7 @@ def cmd_watch(args) -> int:
     assistant = ChessAssistant(templates=templates, engine=args.engine, depth=args.depth,
                                movetime=args.movetime, player=args.player, flip=args.flip)
 
-    # превью делаем компактным и ставим рядом с окном игры
-    preview_size: Optional[Tuple[int, int]] = None
+    # превью ставим рядом с окном игры
     preview_pos: Optional[Tuple[int, int]] = None
     if window is not None and hasattr(src, "screen_rect") and src.screen_rect:
         rect = src.screen_rect
