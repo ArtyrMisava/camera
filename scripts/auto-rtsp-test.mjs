@@ -35,7 +35,7 @@ if (process.platform !== 'win32') {
   const probe = path.join(temp, 'ffprobe');
   const encoder = path.join(temp, 'ffmpeg');
   const attemptsFile = path.join(temp, 'attempts');
-  fs.writeFileSync(probe, `#!/usr/bin/env node\nconst fs = require('fs');\nconst url = process.argv.at(-1);\nfs.appendFileSync(process.env.TEST_ATTEMPTS, url + '\\n');\nif (url.includes('127.0.0.3')) { console.error('401 Unauthorized'); process.exit(1); }\nif (url.includes('127.0.0.4')) { setTimeout(() => process.exit(1), 60000); }\nelse if (url.includes('/avstream/channel=2/stream=')) { console.log('video'); }\nelse { process.exit(1); }\n`, { mode: 0o755 });
+  fs.writeFileSync(probe, `#!/usr/bin/env node\nconst fs = require('fs');\nif (process.argv.includes('-h')) { console.log('  -timeout <int64> set timeout in microseconds'); process.exit(0); }\nconst url = process.argv.at(-1);\nfs.appendFileSync(process.env.TEST_ATTEMPTS, url + '\\n');\nif (url.includes('127.0.0.3')) { console.error('401 Unauthorized'); process.exit(1); }\nif (url.includes('127.0.0.4')) { setTimeout(() => process.exit(1), 60000); }\nelse if (url.includes('/avstream/channel=2/stream=')) { console.log('video'); }\nelse { process.exit(1); }\n`, { mode: 0o755 });
   fs.writeFileSync(encoder, `#!/usr/bin/env node\nconst fs = require('fs');\nconst dest = process.argv.at(-1);\nif (dest.endsWith('index.m3u8')) { fs.writeFileSync(dest, '#EXTM3U\\n'); setInterval(() => {}, 1000); }\nelse { process.exit(1); }\n`, { mode: 0o755 });
   const configFile = path.join(temp, 'cameras.json');
   fs.writeFileSync(configFile, JSON.stringify({ cameras: [] }));

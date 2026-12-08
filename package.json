@@ -12,7 +12,7 @@
     "dev": "node --no-warnings --watch server/index.js",
     "seed:demo": "node --no-warnings scripts/seed-demo.js",
     "vendor": "node scripts/vendor.js",
-    "test": "node --no-warnings scripts/rtsp-test.mjs && node --no-warnings scripts/camera-management-test.mjs && node --no-warnings scripts/auto-rtsp-test.mjs",
+    "test": "node --no-warnings scripts/rtsp-test.mjs && node --no-warnings scripts/rtsp-timeout-test.mjs && node --no-warnings scripts/rtsp-live-test.mjs && node --no-warnings scripts/camera-management-test.mjs && node --no-warnings scripts/auto-rtsp-test.mjs",
     "postinstall": "node scripts/vendor.js"
   },
   "dependencies": {

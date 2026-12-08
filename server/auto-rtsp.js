@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { FFPROBE } from './paths.js';
 import { buildRtspUrl } from './config.js';
+import { probeRtspTimeoutArgs } from './rtsp-timeout.js';
 
 // Deliberately finite: no network scan, only the host and port supplied by the user.
 export const AUTO_VENDORS = [
@@ -56,7 +57,7 @@ export async function probeRtsp(camera, stream, signal) {
       let timedOut = false;
       const proc = spawn(FFPROBE, [
         '-v', 'error', '-rtsp_transport', camera.transport === 'udp' ? 'udp' : 'tcp',
-        '-rw_timeout', '6000000', '-analyzeduration', '1000000', '-probesize', '32768',
+        ...probeRtspTimeoutArgs(6_000_000), '-analyzeduration', '1000000', '-probesize', '32768',
         '-select_streams', 'v:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', url,
       ], { stdio: ['ignore', 'pipe', 'pipe'] });
       proc.stdout.on('data', (data) => { out = (out + data).slice(-1024); });

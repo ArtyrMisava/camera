@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { FFMPEG, HLS_DIR, SNAPSHOT_DIR } from './paths.js';
 import { buildRtspUrl } from './config.js';
 import { resolveAutoCamera } from './auto-rtsp.js';
+import { rtspTimeoutArgs } from './rtsp-timeout.js';
 
 const IDLE_STOP_MS = 25_000; // стрим без зрителей живёт ещё 25 с (быстрое переключение не рвёт картинку)
 const STARTUP_TIMEOUT_MS = 20_000;
@@ -76,7 +77,7 @@ class CameraStream extends EventEmitter {
       '-fflags', 'nobuffer',
       '-flags', 'low_delay',
       '-allowed_media_types', 'video',
-      '-rw_timeout', '10000000',
+      ...rtspTimeoutArgs(10_000_000),
       '-i', url
     );
     return args;
@@ -450,7 +451,7 @@ export class StreamManager extends EventEmitter {
     if (camera.demo) {
       args.push('-f', 'lavfi', '-i', `color=c=#0f172a:s=1280x720`, '-frames:v', '1');
     } else {
-      args.push('-rtsp_transport', 'tcp', '-rw_timeout', '8000000', '-i', buildRtspUrl(camera, { stream: camera.stream }));
+      args.push('-rtsp_transport', 'tcp', ...rtspTimeoutArgs(8_000_000), '-i', buildRtspUrl(camera, { stream: camera.stream }));
     }
     const filters = [];
     if (camera.maxWidth) filters.push(`scale='min(${camera.maxWidth},iw)':-2`);
