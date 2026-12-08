@@ -13,6 +13,7 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / 'portable' / 'camera-runtime-win-x64.zip'
+ONVIF_OUTPUT = ROOT / 'portable' / 'onvif-addon.zip'
 PACKAGES = [
     ('node-win-x64@22.23.5', 'package/bin/node.exe', 'node.exe'),
     ('@ffmpeg-installer/win32-x64@4.1.0', 'package/ffmpeg.exe', 'ffmpeg.exe'),
@@ -38,8 +39,18 @@ with tempfile.TemporaryDirectory(prefix='camera-bundle-') as tmp:
             raise RuntimeError('Run npm ci first')
         for file in sorted(modules.rglob('*')):
             relative = file.relative_to(modules)
-            if not file.is_file() or relative.parts[0] in {'@ffmpeg-installer', '@ffprobe-installer', 'hls.js', '.bin'} or file.name == '.package-lock.json':
+            if not file.is_file() or relative.parts[0] in {'@ffmpeg-installer', '@ffprobe-installer', 'hls.js', 'onvif', '.bin'} or file.name == '.package-lock.json':
                 continue
             bundle.write(file, pathlib.PurePosixPath('node_modules', *relative.parts).as_posix())
         bundle.writestr('bundle-version.txt', '1\n')
 print(f'{OUTPUT}: {os.path.getsize(OUTPUT) / 1024 / 1024:.1f} MiB')
+
+# Small separate add-on: existing users do not need to redownload the 81 MiB runtime.
+with zipfile.ZipFile(ONVIF_OUTPUT, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as addon:
+    module = ROOT / 'node_modules' / 'onvif'
+    if not (module / 'package.json').is_file():
+        raise RuntimeError('Run npm ci first (onvif is missing)')
+    for file in sorted(module.rglob('*')):
+        if file.is_file():
+            addon.write(file, pathlib.PurePosixPath('onvif', *file.relative_to(module).parts).as_posix())
+print(f'{ONVIF_OUTPUT}: {os.path.getsize(ONVIF_OUTPUT) / 1024 / 1024:.1f} MiB')

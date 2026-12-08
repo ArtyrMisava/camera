@@ -4,6 +4,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { config } from './config.js';
 import { addCameras, deleteCamera } from './camera-management.js';
+import { readCameraSettings, updateNtp } from './onvif-settings.js';
 import { HLS_DIR, SNAPSHOT_DIR, PUBLIC_DIR, FFMPEG, ensureDirs } from './paths.js';
 import { StreamManager } from './streams.js';
 import {
@@ -139,6 +140,29 @@ app.delete('/api/cameras/:id', requireAdmin, (req, res) => {
     res.status(500).json({ error: 'Не удалось сохранить конфигурацию камер' });
   }
 });
+
+// Camera settings change the device itself, not just this viewer.
+// Only administrators, with same-origin POSTs and the saved camera host, may use them.
+function requireSameOrigin(req, res, next) {
+  try {
+    const origin = new URL(req.get('origin'));
+    if (!['http:', 'https:'].includes(origin.protocol) || origin.host !== req.get('host')) throw new Error('origin');
+  } catch { return res.status(403).json({ error: 'Запрос должен быть отправлен со страницы программы' }); }
+  next();
+}
+
+const onvifInProgress = new Set();
+for (const [action, operation] of [['read', readCameraSettings], ['ntp', updateNtp]]) {
+  app.post(`/api/cameras/:id/onvif/${action}`, requireAdmin, requireSameOrigin, async (req, res) => {
+    const camera = config.getCamera(req.params.id);
+    if (!camera) return res.status(404).json({ error: 'Камера не найдена' });
+    if (onvifInProgress.has(camera.id)) return res.status(409).json({ error: 'Другая операция ONVIF для этого устройства ещё выполняется' });
+    onvifInProgress.add(camera.id);
+    try { res.json(await operation(camera, req.body || {})); }
+    catch (error) { res.status(error.status || 500).json({ error: error.status ? error.message : 'Не удалось выполнить настройку ONVIF' }); }
+    finally { onvifInProgress.delete(camera.id); }
+  });
+}
 
 app.get('/api/cameras/:id/snapshot', requireAuth, async (req, res) => {
   const camera = config.getCamera(req.params.id);

@@ -414,6 +414,7 @@ function fillEmptySlots(grid, count) {
 }
 
 function wireTile(tile, camera) {
+  tile.querySelector('[data-act="settings"]').hidden = state.user.role !== 'admin' || camera.demo || !camera.host;
   $$('.tile-actions button', tile).forEach((button) => {
     button.addEventListener('click', async (event) => {
       event.stopPropagation();
@@ -442,6 +443,8 @@ function wireTile(tile, camera) {
         }
       } else if (action === 'diag') {
         openDiagnostics(camera.id);
+      } else if (action === 'settings') {
+        openCameraSettings(camera);
       }
     });
   });
@@ -691,12 +694,113 @@ function openCameraManagement() {
           toast('Камера удалена', 'ok');
         } catch (error) { toast(error.message, 'error'); }
       });
-      row.append(text, button);
+      if (!camera.demo && camera.host) {
+        const settings = document.createElement('button');
+        settings.className = 'btn btn-sm';
+        settings.textContent = 'Настройки';
+        settings.addEventListener('click', () => openCameraSettings(camera));
+        row.append(text, settings, button);
+      } else row.append(text, button);
       box.append(row);
     }
   };
   render();
   openModal('Управление камерами', box);
+}
+
+function openCameraSettings(camera) {
+  const form = document.createElement('form');
+  form.className = 'camera-form';
+  form.innerHTML = `
+    <p class="notice">Настройки изменяются на самом устройстве, а не только в программе. Если указан IP регистратора, изменение времени повлияет на весь регистратор и может изменить временные метки архива.</p>
+    <p class="muted">Поддерживается ONVIF устройства. Для настроек нужен ONVIF/HTTP-порт, который может отличаться от RTSP-порта 554. Камера и её учётная запись должны разрешать настройку ONVIF.</p>
+    <label class="field"><span>ONVIF-порт (часто 80, 8000 или 8899)</span><input name="port" type="number" min="1" max="65535" value="80" required /></label>
+    <label class="field"><span>Учётная запись ONVIF</span><select name="credentials"><option value="saved">Использовать логин и пароль камеры</option><option value="other">Ввести другие данные ONVIF</option></select></label>
+    <div class="row-2" id="onvifCredentials" hidden>
+      <label class="field"><span>Логин ONVIF</span><input name="username" type="text" autocomplete="off" /></label>
+      <label class="field"><span>Пароль ONVIF</span><input name="password" type="password" autocomplete="off" /></label>
+    </div>
+    <div class="actions"><button class="btn" type="button" id="readOnvif">Считать настройки</button></div>
+    <p class="auth-error" hidden></p>
+    <div id="onvifSettings" hidden>
+      <dl class="kv" id="onvifSummary"></dl>
+      <label class="field"><span>Источник NTP-сервера</span><select name="source"><option value="manual">Указать сервер вручную</option><option value="dhcp">Получать сервер через DHCP</option></select></label>
+      <label class="field" id="ntpServerField"><span>NTP-сервер (IP или имя, без порта)</span><input name="server" type="text" placeholder="Например, pool.ntp.org" /></label>
+      <label class="checkbox-line"><input type="checkbox" name="enableNtp" /> Включить на устройстве режим синхронизации времени по NTP</label>
+      <p class="muted">Ручное сохранение заменит весь список NTP одним сервером. Без галочки режим часов не меняется. Изменение времени может повлиять на архив; синхронизация происходит не обязательно сразу.</p>
+      <div class="actions"><button class="btn btn-primary" type="submit">Сохранить на устройстве</button></div>
+    </div>`;
+  const connFields = [form.elements.port, form.elements.credentials, form.elements.username, form.elements.password];
+  form.elements.port.value = localStorage.getItem(`onvif-port:${camera.id}`) || '80';
+  const status = $('.auth-error', form);
+  const settings = $('#onvifSettings', form);
+  const source = form.elements.source;
+  const toggleSource = () => { $('#ntpServerField', form).hidden = source.value === 'dhcp'; };
+  source.addEventListener('change', toggleSource);
+  for (const field of connFields) field.addEventListener('input', () => {
+    settings.hidden = true;
+    status.hidden = true;
+    $('#onvifCredentials', form).hidden = form.elements.credentials.value !== 'other';
+  });
+  form.elements.credentials.addEventListener('change', () => {
+    settings.hidden = true;
+    $('#onvifCredentials', form).hidden = form.elements.credentials.value !== 'other';
+  });
+  const connection = () => ({
+    port: Number(form.elements.port.value),
+    useOtherCredentials: form.elements.credentials.value === 'other',
+    username: form.elements.username.value,
+    password: form.elements.password.value,
+  });
+  const showError = (error) => { status.textContent = error.message; status.hidden = false; };
+  const setBusy = (busy) => $$('button, input, select', form).forEach((field) => { field.disabled = busy; });
+  const showSummary = (data) => {
+    const label = data.device ? [data.device.manufacturer, data.device.model, data.device.firmwareVersion].filter(Boolean).join(' · ') : '';
+    const details = [
+      ['Устройство', label || camera.name],
+      ['Время устройства (UTC)', data.time.utc || 'не сообщается'],
+      ['Режим часов', data.time.mode || 'не сообщается'],
+      ['Часовой пояс', data.time.timezone || 'не сообщается'],
+      ['Летнее время', data.time.daylightSavings === null ? 'не сообщается' : data.time.daylightSavings ? 'включено' : 'выключено'],
+      ['Ручные NTP-серверы', data.ntp.manual.join(', ') || 'нет'],
+      ['NTP через DHCP', data.ntp.fromDhcpServers.join(', ') || 'нет'],
+    ];
+    $('#onvifSummary', form).innerHTML = details.map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd>`).join('');
+    source.value = data.ntp.fromDHCP ? 'dhcp' : 'manual';
+    form.elements.server.value = data.ntp.manual[0] || '';
+    form.elements.enableNtp.checked = false;
+    toggleSource();
+    settings.hidden = false;
+  };
+  $('#readOnvif', form).addEventListener('click', async () => {
+    if (!form.elements.port.reportValidity()) return;
+    status.hidden = true;
+    settings.hidden = true;
+    setBusy(true);
+    try {
+      const data = await api.readCameraSettings(camera.id, connection());
+      localStorage.setItem(`onvif-port:${camera.id}`, form.elements.port.value);
+      showSummary(data);
+    } catch (error) { showError(error); }
+    finally { setBusy(false); }
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (settings.hidden) return;
+    const fromDHCP = source.value === 'dhcp';
+    const server = form.elements.server.value.trim();
+    if (!fromDHCP && !server) { showError(new Error('Укажите NTP-сервер')); return; }
+    if (!confirm(`Изменить настройки NTP на устройстве «${camera.name}»? Изменение времени может повлиять на архив.`)) return;
+    status.hidden = true;
+    setBusy(true);
+    try {
+      const data = await api.updateNtp(camera.id, { ...connection(), fromDHCP, server, enableNtp: form.elements.enableNtp.checked });
+      showSummary(data);
+      toast('Команда сохранена. Проверьте время и синхронизацию на устройстве.', 'ok');
+    } catch (error) { settings.hidden = true; showError(error); }
+    finally { setBusy(false); }
+  });
+  openModal(`Настройки устройства · ${camera.name}`, form);
 }
 
 function openPasswordModal() {

@@ -6,8 +6,9 @@ if not exist "%CAMERA_PORTABLE_DIR%\node.exe" goto unpack
 if not exist "%CAMERA_PORTABLE_DIR%\ffmpeg.exe" goto unpack
 if not exist "%CAMERA_PORTABLE_DIR%\ffprobe.exe" goto unpack
 if not exist "%CAMERA_PORTABLE_DIR%\node_modules\express\package.json" goto unpack
+if not exist "%CAMERA_PORTABLE_DIR%\node_modules\onvif\package.json" goto unpack
 if not exist "%CAMERA_PORTABLE_DIR%\bundle-version.txt" goto unpack
-findstr /x /c:"1" "%CAMERA_PORTABLE_DIR%\bundle-version.txt" >nul || goto unpack
+findstr /x /c:"2" "%CAMERA_PORTABLE_DIR%\bundle-version.txt" >nul || goto unpack
 goto run
 
 :unpack

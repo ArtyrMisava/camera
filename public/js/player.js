@@ -18,6 +18,8 @@ export class CameraPlayer {
     this.retryTimer = null;
     this.retries = 0;
     this.generation = 0;
+    this.lastMediaRecovery = 0;
+    this.networkRecoveries = 0;
     this.video = tile.querySelector('.tile-video');
   }
 
@@ -35,8 +37,8 @@ export class CameraPlayer {
       }
       this.token = token;
       this.onStatus?.(status);
-      // Automatic discovery can take longer than HLS's normal manifest retries.
-      if (this.camera.vendor === 'auto' && !this.camera.rtsp) {
+      // Wait for a playlist instead of repeatedly reconnecting during startup.
+      {
         while (!this.destroyed && generation === this.generation) {
           const data = await api.status();
           const current = data.statuses.find((item) => item.id === this.camera.id && item.quality === quality);
@@ -62,17 +64,29 @@ export class CameraPlayer {
     if (Hls && Hls.isSupported()) {
       this.hls?.destroy();
       const hls = new Hls({
-        lowLatencyMode: true,
-        liveSyncDurationCount: 2,
-        liveMaxLatencyDurationCount: 6,
-        maxBufferLength: 6,
-        manifestLoadingMaxRetry: 4,
-        manifestLoadingRetryDelay: 500,
-        fragLoadingMaxRetry: 4,
+        lowLatencyMode: false,
+        liveSyncDurationCount: 3,
+        liveMaxLatencyDurationCount: 8,
+        maxBufferLength: 16,
+        maxMaxBufferLength: 30,
+        manifestLoadingMaxRetry: 8,
+        manifestLoadingRetryDelay: 1000,
+        fragLoadingMaxRetry: 8,
       });
       this.hls = hls;
+      this.networkRecoveries = 0;
       hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) this.scheduleRetry(data.details || 'Ошибка HLS');
+        if (!data.fatal || this.destroyed || this.hls !== hls) return;
+        // Preserve the existing stream and buffer for transient network/media errors.
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && this.networkRecoveries < 3) {
+          this.networkRecoveries += 1;
+          hls.startLoad();
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && Date.now() - this.lastMediaRecovery > 30_000) {
+          this.lastMediaRecovery = Date.now();
+          hls.recoverMediaError();
+        } else {
+          this.scheduleRetry(data.details || 'Ошибка HLS');
+        }
       });
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         this.setLoading(false);
@@ -80,6 +94,7 @@ export class CameraPlayer {
         this.tile.classList.remove('error');
         this.video.play().catch(() => {});
       });
+      hls.on(Hls.Events.FRAG_BUFFERED, () => { this.networkRecoveries = 0; });
       hls.loadSource(url);
       hls.attachMedia(this.video);
     } else if (this.video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -96,6 +111,9 @@ export class CameraPlayer {
     this.setLoading(true);
     this.retries += 1;
     if (this.retries > 8) {
+      this.hls?.destroy();
+      this.hls = null;
+      this.releaseServerStream();
       this.fail(reason === 'bufferStalledError' ? 'Поток нестабилен, попробуйте дополнительный поток' : `Ошибка потока: ${reason}`);
       return;
     }

@@ -11,7 +11,8 @@ const IDLE_STOP_MS = 25_000; // стрим без зрителей живёт е
 const STARTUP_TIMEOUT_MS = 20_000;
 const BACKOFF_MS = [0, 2_000, 5_000, 10_000, 20_000, 30_000];
 const SNAPSHOT_INTERVAL_MS = 30_000;
-const STATS_INTERVAL_MS = 15_000;
+const STATS_INTERVAL_MS = 60_000;
+let lastStartNumber = 0;
 
 function safeName(value) {
   return String(value).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'camera';
@@ -75,8 +76,6 @@ class CameraStream extends EventEmitter {
       args.push('-rtsp_transport', 'tcp');
     }
     args.push(
-      '-fflags', 'nobuffer',
-      '-flags', 'low_delay',
       '-allowed_media_types', 'video',
       ...rtspTimeoutArgs(10_000_000),
       '-i', url
@@ -96,14 +95,16 @@ class CameraStream extends EventEmitter {
 
     const args = [];
     if (filters.length) args.push('-vf', filters.join(','));
-    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-profile:v', 'main', '-pix_fmt', 'yuv420p');
+    args.push('-c:v', 'libx264', '-preset', quality === 'sub' ? 'superfast' : 'veryfast', '-tune', 'zerolatency', '-profile:v', 'main', '-pix_fmt', 'yuv420p');
     args.push('-g', String(gop), '-keyint_min', String(gop), '-sc_threshold', '0');
     args.push('-b:v', quality === 'sub' ? '900k' : '2500k', '-maxrate', quality === 'sub' ? '1200k' : '3500k', '-bufsize', '1500k');
     args.push('-an');
     args.push(
       '-f', 'hls',
       '-hls_time', String(this.options.segmentSeconds),
-      '-hls_list_size', '6',
+      '-hls_list_size', '10',
+      '-hls_delete_threshold', '5',
+      '-start_number', String(this.startNumber),
       '-hls_flags', 'delete_segments+omit_endlist+independent_segments+temp_file',
       '-hls_segment_type', 'mpegts',
       '-hls_allow_cache', '0',
@@ -146,13 +147,22 @@ class CameraStream extends EventEmitter {
       }
     }
 
-    // A previous run must not make a new connection appear live prematurely.
-    for (const file of fs.readdirSync(this.dir)) {
-      if (file === 'index.m3u8' || /^seg_\d+\.ts(?:\.tmp)?$/.test(file)) {
-        try { fs.unlinkSync(path.join(this.dir, file)); } catch { /* best effort */ }
-      }
+    // Remove the old playlist immediately, but let already buffered clients fetch
+    // its segments while the replacement encoder starts.
+    const oldSegments = fs.readdirSync(this.dir).filter((file) => /^seg_\d+\.ts(?:\.tmp)?$/.test(file));
+    try { fs.unlinkSync(this.playlist); } catch { /* no previous playlist */ }
+    if (oldSegments.length) {
+      const cleanup = setTimeout(() => {
+        for (const file of oldSegments) {
+          try { fs.unlinkSync(path.join(this.dir, file)); } catch { /* already removed */ }
+        }
+      }, 60_000);
+      cleanup.unref?.();
     }
-
+    // Unique names and increasing HLS sequence even if entries are recreated.
+    const oldMax = oldSegments.reduce((max, file) => Math.max(max, Number(file.match(/^seg_(\d+)/)?.[1] || 0)), 0);
+    lastStartNumber = Math.max(Date.now(), lastStartNumber + 1_000_000, oldMax + 1_000_000);
+    this.startNumber = lastStartNumber;
     const args = [
       '-hide_banner',
       '-loglevel', 'warning',
@@ -220,6 +230,9 @@ class CameraStream extends EventEmitter {
         this.stopping = false;
         this.status = 'idle';
         this.emit('status', this);
+        const restartAfterStop = this.restartAfterStop;
+        this.restartAfterStop = false;
+        if (restartAfterStop && this.viewersNeeded) this.start();
         return;
       }
       this.status = 'error';
@@ -309,6 +322,7 @@ class CameraStream extends EventEmitter {
 
   addClient() {
     this.clients += 1;
+    if (this.proc && this.stopping) this.restartAfterStop = true;
     this.clearIdleTimer();
     if (!this.proc && !this.restartTimer && !this.resolveController) this.start();
     else if (!this.proc && this.restartTimer) {
@@ -340,6 +354,7 @@ class CameraStream extends EventEmitter {
   }
 
   stop() {
+    this.restartAfterStop = false;
     this.stopStatsTimer();
     for (const proc of this.statsProcesses) proc.kill('SIGKILL');
     clearTimeout(this.restartTimer);
@@ -465,6 +480,11 @@ export class StreamManager extends EventEmitter {
     if (this.shuttingDown) return null;
     const file = this.snapshotPath(camera.id);
     const existing = this.snapshotAge(camera.id);
+    // Do not open a second RTSP connection just to refresh thumbnails while
+    // the same device is already being viewed; explicit snapshots still work.
+    if (!force && [...this.streams.values()].some((entry) => entry.camera.id === camera.id && entry.viewersNeeded)) {
+      return existing.ageSeconds === null ? null : file;
+    }
     if (!force && existing.ageSeconds !== null && existing.ageSeconds < 5) return file;
 
     const args = ['-hide_banner', '-loglevel', 'error', '-y'];

@@ -632,3 +632,10 @@ textarea:focus { outline: none; border-color: var(--accent); }
 @media (max-width: 620px) {
   #shutdownBtn { white-space: normal; font-size: 11px; padding: 6px; }
 }
+
+#onvifSettings { display: grid; gap: 12px; }
+#onvifSettings .kv { margin: 4px 0; }
+.checkbox-line { display: flex; gap: 8px; align-items: flex-start; }
+.checkbox-line input { margin-top: 4px; flex: none; }
+.manage-camera-row { flex-wrap: wrap; }
+.manage-camera-row span { flex: 1 1 120px; }

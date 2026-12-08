@@ -13,9 +13,12 @@ The committed `portable/camera-runtime-win-x64.zip` contains:
   https://github.com/FFmpeg/FFmpeg and the referenced build identifiers identify
   the source revisions. The installers' metadata and original package archives
   are available from https://registry.npmjs.org/.
-- Express and its npm dependencies. Their respective license files and package
+- Express, ONVIF (`onvif` 1.1.1, MIT, copyright Andrew Laptev), and their npm dependencies. Their respective license files and package
   metadata are included alongside them in the archive. hls.js is included in
   `public/vendor/` under the Apache-2.0 license.
 
 For maintainers: rebuild with `npm ci` and `python3 scripts/build-windows-bundle.py`.
 Building requires Internet access; using the resulting bundle does not.
+
+The ONVIF module is distributed in the separate `portable/onvif-addon.zip` and
+extracted together with the base runtime; both ZIPs are required.

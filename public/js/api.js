@@ -31,6 +31,8 @@ export const api = {
   startStream: (id, { quality = 'main', stream } = {}) =>
     request(`/api/stream/${encodeURIComponent(id)}/start?quality=${quality}${stream !== undefined ? `&stream=${stream}` : ''}`),
   stopStream: (token) => request('/api/stream/stop', { method: 'POST', body: { token } }),
+  readCameraSettings: (id, body) => request(`/api/cameras/${encodeURIComponent(id)}/onvif/read`, { method: 'POST', body }),
+  updateNtp: (id, body) => request(`/api/cameras/${encodeURIComponent(id)}/onvif/ntp`, { method: 'POST', body }),
   diagnostics: (id, quality = 'main') => request(`/api/diagnostics/${encodeURIComponent(id)}?quality=${quality}`),
 
   presets: () => request('/api/presets'),

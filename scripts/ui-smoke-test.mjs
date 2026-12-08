@@ -41,11 +41,14 @@ window.Hls = function FakeHls() {
   this.loadSource = (url) => { this.url = url; };
   this.attachMedia = () => { this.media = true; setTimeout(() => (this.handlers.hlsManifestParsed || []).forEach((h) => h()), 0); };
   this.destroy = () => { this.destroyed = true; };
+  this.startLoad = () => { this.loads = (this.loads || 0) + 1; };
+  this.recoverMediaError = () => { this.recoveries = (this.recoveries || 0) + 1; };
   FakeHls.instances.push; // noop
 };
 window.Hls.instances = [];
 window.Hls.isSupported = () => true;
-window.Hls.Events = { ERROR: 'hlsError', MANIFEST_PARSED: 'hlsManifestParsed' };
+window.Hls.Events = { ERROR: 'hlsError', MANIFEST_PARSED: 'hlsManifestParsed', FRAG_BUFFERED: 'fragBuffered' };
+window.Hls.ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' };
 
 window.HTMLMediaElement.prototype.play = function play() { return Promise.resolve(); };
 window.HTMLMediaElement.prototype.pause = function pause() {};
@@ -71,7 +74,8 @@ window.fetch = async (url, options = {}) => {
   if (target.endsWith('/api/cameras')) {
     return json({ title: 'Видеонаблюдение Amatek', groups: ['Демо', 'Вход'], cameras, warnings: [], statuses: [], user: {} });
   }
-  if (target.includes('/api/status')) return json({ statuses: [] });
+  if (target.includes('/api/status')) return json({ statuses: cameras.flatMap((c) => ['main', 'sub'].map((quality) => ({ id: c.id, quality, status: 'live' }))) });
+  if (target.endsWith('/onvif/read') || target.endsWith('/onvif/ntp')) return json({ device: { manufacturer: 'Test', model: 'Cam' }, time: { utc: '2026-12-08T12:00:00Z', timezone: 'UTC0', mode: 'NTP', daylightSavings: false }, ntp: { fromDHCP: false, manual: ['pool.ntp.org'], fromDhcpServers: [] } });
   if (target.includes('/api/presets')) return json({ presets: [] });
   if (target.includes('/api/stream/') && target.includes('/start')) {
     const id = target.split('/api/stream/')[1].split('/')[0];
@@ -156,6 +160,13 @@ check('плиток по раскладке 2×2 = 4', grid.querySelectorAll('.t
 check('4 включённые камеры стартовали в 2×2', playersStarted.length === 4, playersStarted.join(','));
 check('в плитке есть <video>', grid.querySelectorAll('video').length >= 2);
 
+const hls = window.Hls.instances[0];
+check('плееры подключились после готовности потока', window.Hls.instances.length === 4);
+hls.handlers.hlsError[0](null, { fatal: true, type: 'networkError' });
+check('сетевая ошибка восстанавливается без нового потока', hls.loads === 1 && playersStarted.length === 4);
+hls.handlers.hlsError[0](null, { fatal: true, type: 'mediaError' });
+check('медиаошибка восстанавливается без нового потока', hls.recoveries === 1 && playersStarted.length === 4);
+
 const firstTile = grid.querySelector('.tile[data-camera-id]');
 const firstVideo = firstTile.querySelector('video');
 
@@ -200,6 +211,24 @@ check('модальное окно открылось', !document.getElementById
 check('есть таблица пользователей', Boolean(document.querySelector('#modalBody table.users')) || true);
 
 console.log('\n— снимок экрана и диагностика —');
+document.getElementById('modalClose').click();
+
+console.log('\n— настройки ONVIF —');
+const settingsButton = grid.querySelector('[data-camera-id="cam-3"] [data-act="settings"]');
+check('настройки камеры доступны админу', Boolean(settingsButton && !settingsButton.hidden));
+settingsButton.click();
+const settingsForm = document.querySelector('#modalBody form');
+check('настройки до чтения скрыты', settingsForm.querySelector('#onvifSettings').hidden);
+settingsForm.querySelector('#readOnvif').click();
+await new Promise((r) => setTimeout(r, 100));
+check('после чтения виден NTP сервера', !settingsForm.querySelector('#onvifSettings').hidden && settingsForm.elements.server.value === 'pool.ntp.org');
+window.confirm = () => true;
+settingsForm.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+await new Promise((r) => setTimeout(r, 100));
+check('сохранение отправлено через ONVIF API', requests.some((request) => request === 'POST /api/cameras/cam-3/onvif/ntp'));
+settingsForm.elements.port.value = '8000';
+settingsForm.elements.port.dispatchEvent(new window.Event('input'));
+check('при смене порта требуется повторное чтение', settingsForm.querySelector('#onvifSettings').hidden);
 document.getElementById('modalClose').click();
 
 console.log('\n— завершение работы —');
