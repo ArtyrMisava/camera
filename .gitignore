@@ -4,3 +4,7 @@ data/
 *.log
 npm-debug.log*
 .DS_Store
+
+# Extracted offline Windows runtime (the ZIP itself is versioned)
+.camera-runtime/
+.camera-runtime.tmp/

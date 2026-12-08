@@ -91,6 +91,8 @@
 
       <div class="body">
         <aside class="sidebar" id="sidebar">
+          <button class="btn btn-primary btn-block" id="addCameraBtn" hidden>+ Добавить камеры</button>
+          <button class="btn btn-ghost btn-block" id="manageCamerasBtn" hidden>Управление камерами</button>
           <div class="sidebar-section">
             <h2>Группы</h2>
             <div class="chips" id="groupChips"></div>
@@ -114,7 +116,7 @@
           <div class="grid" id="grid" data-layout="2"></div>
           <div class="empty" id="emptyState" hidden>
             <h2>Камеры не найдены</h2>
-            <p>Добавьте устройства в файл <code>config/cameras.json</code> — изменения подхватываются без перезапуска.</p>
+            <p>Нажмите «Добавить камеры» и укажите IP-адреса и RTSP-порты устройств.</p>
           </div>
         </main>
       </div>

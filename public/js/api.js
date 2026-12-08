@@ -24,6 +24,8 @@ export const api = {
   logout: () => request('/api/logout', { method: 'POST' }),
 
   cameras: () => request('/api/cameras'),
+  addCameras: (body) => request('/api/cameras', { method: 'POST', body }),
+  deleteCamera: (id) => request(`/api/cameras/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   status: () => request('/api/status'),
   startStream: (id, { quality = 'main', stream } = {}) =>
     request(`/api/stream/${encodeURIComponent(id)}/start?quality=${quality}${stream !== undefined ? `&stream=${stream}` : ''}`),

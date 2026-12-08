@@ -17,21 +17,41 @@ export class CameraPlayer {
     this.destroyed = false;
     this.retryTimer = null;
     this.retries = 0;
+    this.generation = 0;
     this.video = tile.querySelector('.tile-video');
   }
 
   async start() {
+    const generation = ++this.generation;
     this.setLoading(true);
+    const errorBox = this.tile.querySelector('.tile-error');
+    if (errorBox) errorBox.hidden = true;
     try {
-      const { url, token, status } = await api.startStream(this.camera.id, { quality: this.quality });
-      if (this.destroyed) {
+      const quality = this.quality;
+      const { url, token, status } = await api.startStream(this.camera.id, { quality });
+      if (this.destroyed || generation !== this.generation) {
         api.stopStream(token).catch(() => {});
         return;
       }
       this.token = token;
       this.onStatus?.(status);
+      // Automatic discovery can take longer than HLS's normal manifest retries.
+      if (this.camera.vendor === 'auto' && !this.camera.rtsp) {
+        while (!this.destroyed && generation === this.generation) {
+          const data = await api.status();
+          const current = data.statuses.find((item) => item.id === this.camera.id && item.quality === quality);
+          if (this.destroyed || generation !== this.generation) return;
+          if (current) this.onStatus?.(current);
+          if (current?.status === 'error') throw new Error(current.error || 'Не удалось подключиться к камере');
+          if (current?.status === 'live') break;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+        if (this.destroyed || generation !== this.generation) return;
+      }
       this.attach(url);
     } catch (error) {
+      if (this.destroyed || generation !== this.generation) return;
+      this.releaseServerStream();
       this.fail(error.message);
     }
   }
@@ -85,6 +105,7 @@ export class CameraPlayer {
 
   async restart() {
     if (this.destroyed) return;
+    this.generation += 1;
     this.releaseServerStream();
     this.hls?.destroy();
     this.hls = null;
@@ -136,6 +157,7 @@ export class CameraPlayer {
 
   destroy() {
     this.destroyed = true;
+    this.generation += 1;
     clearTimeout(this.retryTimer);
     this.hls?.destroy();
     this.hls = null;

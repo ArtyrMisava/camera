@@ -1,8 +1,9 @@
-import express from 'express';
+import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { config } from './config.js';
+import { addCameras, deleteCamera } from './camera-management.js';
 import { HLS_DIR, SNAPSHOT_DIR, PUBLIC_DIR, FFMPEG, ensureDirs } from './paths.js';
 import { StreamManager } from './streams.js';
 import {
@@ -18,6 +19,12 @@ import {
 } from './auth.js';
 import { countUsers, createUser, db, deleteUser, listUsers, updateUserPassword } from './db.js';
 
+// The offline Windows bundle keeps its dependencies separate from development node_modules.
+const require = process.env.CAMERA_PORTABLE_DIR
+  ? createRequire(path.join(process.env.CAMERA_PORTABLE_DIR, 'package.json'))
+  : createRequire(import.meta.url);
+const express = require('express');
+
 ensureDirs();
 
 const app = express();
@@ -28,7 +35,7 @@ app.disable('x-powered-by');
 app.use(express.json({ limit: '64kb' }));
 
 // Файлы HLS нельзя кэшировать: иначе браузер надолго «запоминает» старые сегменты
-app.use('/hls', express.static(HLS_DIR, {
+app.use('/hls', requireAuth, express.static(HLS_DIR, {
   setHeaders(res) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -90,6 +97,24 @@ app.get('/api/cameras', requireAuth, (req, res) => {
     statuses: manager.listStatuses(),
     user: req.user,
   });
+});
+
+app.post('/api/cameras', requireAdmin, (req, res) => {
+  try {
+    const ids = addCameras(req.body || {});
+    res.status(201).json({ ids });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.status ? error.message : 'Не удалось сохранить конфигурацию камер' });
+  }
+});
+
+app.delete('/api/cameras/:id', requireAdmin, (req, res) => {
+  try {
+    if (!deleteCamera(req.params.id)) return res.status(404).json({ error: 'Камера не найдена' });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'Не удалось сохранить конфигурацию камер' });
+  }
 });
 
 app.get('/api/cameras/:id/snapshot', requireAuth, async (req, res) => {
@@ -240,6 +265,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 manager.startSnapshotLoop(config.cameras.filter((camera) => camera.enabled));
 
 config.on('change', () => {
+  manager.reconcileCameras(config.cameras);
   console.log('[config] конфигурация камер перезагружена');
   manager.startSnapshotLoop(config.cameras.filter((camera) => camera.enabled));
 });

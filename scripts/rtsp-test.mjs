@@ -1,4 +1,4 @@
-// Проверка формирования RTSP-ссылок под разные линейки Amatek.
+// Проверка формирования RTSP-ссылок под разные линейки Amatek и Optimus.
 import assert from 'node:assert/strict';
 import { buildRtspUrl } from '../server/config.js';
 
@@ -27,6 +27,41 @@ const cases = [
     title: 'XMEye, регистратор AR-серии, канал 2',
     camera: { vendor: 'amatek-xmeye', host: '192.168.0.1', port: 554, username: 'user', password: 'pass', channel: 2, stream: 0 },
     expected: 'rtsp://192.168.0.1:554/user=user&password=pass&channel=2&stream=0.sdp',
+  },
+  {
+    title: 'Optimus Prime, основной поток',
+    camera: { vendor: 'optimus-prime', host: '192.168.1.108', port: 554, username: 'admin', password: 'pass', channel: 1, stream: 0 },
+    expected: 'rtsp://admin:pass@192.168.1.108:554/avstream/channel=1/stream=0.sdp',
+  },
+  {
+    title: 'Optimus Prime, второй канал и дополнительный поток',
+    camera: { vendor: 'optimus-prime', host: '192.168.1.108', port: 8554, username: 'admin', password: 'pass', channel: 2, stream: 1 },
+    expected: 'rtsp://admin:pass@192.168.1.108:8554/avstream/channel=2/stream=1.sdp',
+  },
+  {
+    title: 'Optimus IP-E, дополнительный поток',
+    camera: { vendor: 'optimus-ip-e', host: '192.168.1.93', port: 554, username: 'admin', password: '', channel: 1, stream: 1 },
+    expected: 'rtsp://192.168.1.93:554/user=admin&password=&channel=1&stream=1.sdp?',
+  },
+  {
+    title: 'Optimus IP-P 2 Мп, основной поток',
+    camera: { vendor: 'optimus-ip-p-2mp', host: '192.168.1.168', port: 554, username: 'admin', password: 'pass', stream: 0 },
+    expected: 'rtsp://admin:pass@192.168.1.168:554/0',
+  },
+  {
+    title: 'Optimus IP-P 3–8 Мп, дополнительный поток',
+    camera: { vendor: 'optimus-ip-p-multimp', host: '192.168.1.168', port: 554, username: 'admin', password: 'pass', stream: 1 },
+    expected: 'rtsp://admin:pass@192.168.1.168:554/ch00/1',
+  },
+  {
+    title: 'Amatek IP, основной поток',
+    camera: { vendor: 'amatek-ip', host: '192.168.1.168', port: 554, username: 'admin', password: 'pass', stream: 0 },
+    expected: 'rtsp://admin:pass@192.168.1.168:554/0',
+  },
+  {
+    title: 'Amatek XMEye с подчёркиваниями',
+    camera: { vendor: 'amatek-xmeye-underscore', host: '192.168.1.10', port: 554, username: 'admin', password: '12345', channel: 1, stream: 1 },
+    expected: 'rtsp://192.168.1.10:554/user=admin_password=12345_channel=1_stream=1.sdp',
   },
   {
     title: 'ONVIF/generic, канал 1, основной',

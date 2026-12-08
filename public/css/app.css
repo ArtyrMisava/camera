@@ -615,3 +615,14 @@ pre.log {
   .brand.small div { display: none; }
   .user-btn #userName { display: none; }
 }
+
+.camera-form { display: grid; gap: 12px; }
+.camera-form p { margin: 0; font-size: 12px; }
+textarea {
+  width: 100%; resize: vertical; font: inherit; color: inherit;
+  background: var(--bg-soft); border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px;
+}
+textarea:focus { outline: none; border-color: var(--accent); }
+.manage-camera-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.manage-camera-row span { overflow-wrap: anywhere; }
+@media (max-width: 620px) { .camera-form .row-2 { grid-template-columns: 1fr; } }

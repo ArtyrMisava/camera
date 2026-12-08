@@ -7,16 +7,26 @@ export const CONFIG_FILE = process.env.CAMERAS_CONFIG
   ? path.resolve(process.env.CAMERAS_CONFIG)
   : path.join(ROOT, 'config', 'cameras.json');
 
-const VENDORS = new Set(['amatek-nvr', 'amatek-xmeye', 'generic']);
-
 /** Шаблоны RTSP для поддерживаемых вендоров. */
 export const RTSP_TEMPLATES = {
+  // Auto is resolved by probing, never passed directly to ffmpeg.
+  auto: '',
   // NVR «F-серии»: rtsp://user:pass@ip:554/00  (канал с нуля, вторым символом — поток)
   'amatek-nvr': 'rtsp://{userAuth}{host}:{port}/{channelIndex}{stream}',
   // XMEye-совместимые (AR-*, IP-камеры Amatek):
   'amatek-xmeye': 'rtsp://{host}:{port}/user={user}&password={password}&channel={channel}&stream={stream}.sdp',
-  // Типовой ONVIF/generic вариант
+  // Другие распространённые линейки Amatek и Optimus; модели могут отличаться.
+  'amatek-ip': 'rtsp://{userAuth}{host}:{port}/{stream}',
+  'amatek-xmeye-underscore': 'rtsp://{host}:{port}/user={user}_password={password}_channel={channel}_stream={stream}.sdp',
+  'optimus-ip-e': 'rtsp://{host}:{port}/user={user}&password={password}&channel={channel}&stream={stream}.sdp?',
+  'optimus-prime': 'rtsp://{userAuth}{host}:{port}/avstream/channel={channel}/stream={stream}.sdp',
+  'optimus-ip-p-2mp': 'rtsp://{userAuth}{host}:{port}/{stream}',
+  'optimus-ip-p-multimp': 'rtsp://{userAuth}{host}:{port}/ch00/{stream}',
+  // Пример пути Streaming/Channels, а не автоматическое определение ONVIF.
   generic: 'rtsp://{userAuth}{host}:{port}/Streaming/Channels/{channel}{stream}',
+  'generic-101': 'rtsp://{userAuth}{host}:{port}/Streaming/Channels/{channel}0{streamNumber}',
+  'generic-dahua': 'rtsp://{userAuth}{host}:{port}/cam/realmonitor?channel={channel}&subtype={stream}',
+  'generic-one-based': 'rtsp://{userAuth}{host}:{port}/{streamNumber}',
 };
 
 const DEFAULTS = {
@@ -38,6 +48,7 @@ function urlEncode(value) {
 export function buildRtspUrl(camera, { stream, quality } = {}) {
   const streamIndex = stream ?? (quality === 'sub' ? 1 : camera.stream ?? 0);
   const template = camera.rtsp || RTSP_TEMPLATES[camera.vendor || 'generic'];
+  if (!template) throw new Error('RTSP-путь ещё не определён');
   const host = camera.host || '127.0.0.1';
   const port = camera.port || 554;
   const user = camera.username || '';
@@ -52,12 +63,13 @@ export function buildRtspUrl(camera, { stream, quality } = {}) {
     .replaceAll('{password}', password)
     .replaceAll('{channel}', String(camera.channel ?? 1))
     .replaceAll('{channelIndex}', String(Math.max(0, (camera.channel ?? 1) - 1)))
+    .replaceAll('{streamNumber}', String(Number(streamIndex) + 1))
     .replaceAll('{stream}', String(streamIndex))
 
 }
 
 function redactRtsp(value) {
-  return String(value).replace(/\/\/([^:@/]+):([^@]*)@/, '//$1:***@').replace(/password=[^&.]*/gi, 'password=***');
+  return String(value).replace(/\/\/([^:@/]+):([^@]*)@/, '//$1:***@').replace(/password=[^&\s]*/gi, 'password=***');
 }
 
 function normalizeCamera(raw, index) {
@@ -67,7 +79,7 @@ function normalizeCamera(raw, index) {
     id,
     name,
     group: raw.group ? String(raw.group).trim() : 'Без группы',
-    vendor: VENDORS.has(raw.vendor) ? raw.vendor : 'generic',
+    vendor: Object.hasOwn(RTSP_TEMPLATES, raw.vendor) ? raw.vendor : 'generic',
     host: raw.host ? String(raw.host).trim() : '',
     port: Number(raw.port) || 554,
     username: raw.username ?? '',
@@ -105,7 +117,7 @@ export function publicCamera(camera) {
     demo: Boolean(camera.demo),
     notes: camera.notes,
     hasPassword: Boolean(camera.password),
-    rtsp: camera.demo ? '' : redactRtsp(camera.rtsp || buildRtspUrl(camera)),
+    rtsp: camera.demo || (camera.vendor === 'auto' && !camera.rtsp) ? '' : redactRtsp(camera.rtsp || buildRtspUrl(camera)),
   };
 }
 
