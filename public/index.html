@@ -73,6 +73,7 @@
             <button data-layout="4" title="16 камер">4×4</button>
           </div>
           <button class="btn btn-ghost" id="presetBtn" title="Сохранить текущий набор как пресет">Пресет</button>
+          <button class="btn btn-danger" id="shutdownBtn" title="Остановить программу и все потоки" hidden>Завершить программу</button>
           <div class="user-menu">
             <button class="user-btn" id="userBtn">
               <span class="avatar" id="userAvatar">?</span>
@@ -119,6 +120,14 @@
             <p>Нажмите «Добавить камеры» и укажите IP-адреса и RTSP-порты устройств.</p>
           </div>
         </main>
+      </div>
+    </div>
+
+    <div class="auth-screen" id="shutdownScreen" hidden>
+      <div class="auth-card shutdown-card" role="status">
+        <h1>Программа завершает работу</h1>
+        <p>Дождитесь, пока закроется чёрное окно запуска. После этого можно закрыть эту вкладку и удалить папку программы.</p>
+        <p class="muted">Если папка всё ещё занята, проверьте, что не открыта другая копия программы или командная строка в этой папке.</p>
       </div>
     </div>
 

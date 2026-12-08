@@ -202,6 +202,19 @@ check('есть таблица пользователей', Boolean(document.que
 console.log('\n— снимок экрана и диагностика —');
 document.getElementById('modalClose').click();
 
+console.log('\n— завершение работы —');
+const shutdownButton = document.getElementById('shutdownBtn');
+check('кнопка завершения доступна администратору', !shutdownButton.hidden);
+window.confirm = () => false;
+shutdownButton.click();
+await new Promise((r) => setTimeout(r, 50));
+check('отмена не отправляет запрос', !requests.some((request) => request === 'POST /api/shutdown'));
+window.confirm = () => true;
+shutdownButton.click();
+await new Promise((r) => setTimeout(r, 100));
+check('после подтверждения отправлен запрос', requests.some((request) => request === 'POST /api/shutdown'));
+check('показано сообщение о завершении', !document.getElementById('shutdownScreen').hidden && document.getElementById('app').hidden);
+
 console.log('\n— выход —');
 console.log(`  запросов к API: ${requests.length}`);
 

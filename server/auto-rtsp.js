@@ -19,6 +19,9 @@ export function candidatesForCamera(camera) {
 }
 
 // Bound total concurrent probes, including while many cameras are displayed.
+const activeProbes = new Set();
+export function getActiveProbes() { return [...activeProbes]; }
+
 const MAX_CONCURRENT = 4;
 let running = 0;
 const queue = [];
@@ -60,6 +63,7 @@ export async function probeRtsp(camera, stream, signal) {
         ...probeRtspTimeoutArgs(6_000_000), '-analyzeduration', '1000000', '-probesize', '32768',
         '-select_streams', 'v:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', url,
       ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      activeProbes.add(proc);
       proc.stdout.on('data', (data) => { out = (out + data).slice(-1024); });
       proc.stderr.on('data', (data) => { errors = (errors + data).slice(-4096); });
       const kill = () => { proc.kill('SIGKILL'); };
@@ -67,6 +71,7 @@ export async function probeRtsp(camera, stream, signal) {
       const timer = setTimeout(() => { timedOut = true; kill(); }, 7000);
       proc.on('error', () => {});
       proc.on('close', (code) => {
+        activeProbes.delete(proc);
         clearTimeout(timer);
         signal?.removeEventListener('abort', kill);
         // Don't expose the stderr: it may contain passwords or an RTSP URL.

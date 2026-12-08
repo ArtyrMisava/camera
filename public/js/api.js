@@ -22,6 +22,7 @@ export const api = {
   setup: (body) => request('/api/setup', { method: 'POST', body }),
   login: (body) => request('/api/login', { method: 'POST', body }),
   logout: () => request('/api/logout', { method: 'POST' }),
+  shutdown: () => request('/api/shutdown', { method: 'POST', body: {} }),
 
   cameras: () => request('/api/cameras'),
   addCameras: (body) => request('/api/cameras', { method: 'POST', body }),

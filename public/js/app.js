@@ -106,6 +106,7 @@ async function enterApp() {
   $('#usersMenuItem').hidden = state.user.role !== 'admin';
   $('#addCameraBtn').hidden = state.user.role !== 'admin';
   $('#manageCamerasBtn').hidden = state.user.role !== 'admin';
+  $('#shutdownBtn').hidden = state.user.role !== 'admin';
   setLayout(state.layout, { silent: true });
 
   await loadCameras({ initial: true });
@@ -515,6 +516,22 @@ $('#userDropdown').addEventListener('click', (event) => {
     openUsersModal();
   } else if (action === 'diagnostics') {
     openDiagnostics();
+  }
+});
+
+$('#shutdownBtn').addEventListener('click', async () => {
+  if (!confirm('Завершить программу и остановить все камеры? Это отключит всех пользователей.')) return;
+  const button = $('#shutdownBtn');
+  button.disabled = true;
+  try {
+    await api.shutdown();
+    app.hidden = true;
+    $('#shutdownScreen').hidden = false;
+    for (const player of state.players.values()) player.destroy();
+    state.players.clear();
+  } catch (error) {
+    toast(error.message, 'error');
+    button.disabled = false;
   }
 });
 

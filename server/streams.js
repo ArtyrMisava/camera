@@ -2,9 +2,9 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { FFMPEG, HLS_DIR, SNAPSHOT_DIR } from './paths.js';
+import { FFMPEG, FFPROBE, HLS_DIR, SNAPSHOT_DIR } from './paths.js';
 import { buildRtspUrl } from './config.js';
-import { resolveAutoCamera } from './auto-rtsp.js';
+import { resolveAutoCamera, getActiveProbes } from './auto-rtsp.js';
 import { rtspTimeoutArgs } from './rtsp-timeout.js';
 
 const IDLE_STOP_MS = 25_000; // стрим без зрителей живёт ещё 25 с (быстрое переключение не рвёт картинку)
@@ -46,6 +46,7 @@ class CameraStream extends EventEmitter {
     this.resolvedCamera = null;
     this.resolveController = null;
     this.hasBeenLive = false;
+    this.statsProcesses = new Set();
   }
 
   get quality() {
@@ -163,6 +164,7 @@ class CameraStream extends EventEmitter {
 
     const proc = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     this.proc = proc;
+    this.options.trackChild?.(proc);
     this.startedAt = Date.now();
 
     const onData = (chunk) => {
@@ -237,7 +239,7 @@ class CameraStream extends EventEmitter {
     }, delay || 500);
   }
 
-  async collectStats() {
+  collectStats() {
     if (this.camera.demo) {
       const wide = this.options.quality !== 'sub';
       this.stats.fps = 15;
@@ -247,15 +249,18 @@ class CameraStream extends EventEmitter {
       this.emit('status', this);
       return;
     }
-    const { FFPROBE } = await import('./paths.js');
     const url = buildRtspUrl(this.resolvedCamera || this.camera, { stream: this.options.stream });
     const args = ['-v', 'error', '-rtsp_transport', this.camera.transport === 'udp' ? 'udp' : 'tcp', '-select_streams', 'v:0',
       '-show_entries', 'stream=width,height,avg_frame_rate,bit_rate', '-of', 'json', url];
     const proc = spawn(FFPROBE, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    this.statsProcesses.add(proc);
+    this.options.trackChild?.(proc);
     let out = '';
     proc.stdout.on('data', (chunk) => { out += chunk; });
     const killer = setTimeout(() => proc.kill('SIGKILL'), 12_000);
-    proc.on('exit', () => {
+    proc.on('error', () => {});
+    proc.on('close', () => {
+      this.statsProcesses.delete(proc);
       clearTimeout(killer);
       try {
         const stream = JSON.parse(out).streams?.[0];
@@ -335,6 +340,8 @@ class CameraStream extends EventEmitter {
   }
 
   stop() {
+    this.stopStatsTimer();
+    for (const proc of this.statsProcesses) proc.kill('SIGKILL');
     clearTimeout(this.restartTimer);
     this.restartTimer = null;
     this.clearIdleTimer();
@@ -366,9 +373,17 @@ export class StreamManager extends EventEmitter {
     this.cameraStore = cameraStore;
     this.streams = new Map(); // key = cameraId:quality
     this.snapshotTimers = new Map();
+    this.snapshotProcesses = new Set();
+    this.childProcesses = new Set();
+    this.shuttingDown = false;
     this.alwaysOnCameras = new Set(
       cameraStore.cameras.filter((camera) => camera.enabled && camera.warm).map((camera) => camera.id)
     );
+  }
+
+  trackChild(proc) {
+    this.childProcesses.add(proc);
+    proc.once('close', () => this.childProcesses.delete(proc));
   }
 
   key(cameraId, quality) {
@@ -383,6 +398,7 @@ export class StreamManager extends EventEmitter {
       quality,
       stream: stream ?? (quality === 'sub' ? 1 : camera.stream),
       segmentSeconds: this.cameraStore.defaults.segmentSeconds,
+      trackChild: (proc) => this.trackChild(proc),
     });
     entry.alwaysOn = this.alwaysOnCameras.has(camera.id);
     entry.on('status', () => this.emit('status', entry.toJSON()));
@@ -408,9 +424,18 @@ export class StreamManager extends EventEmitter {
   }
 
   stopAll() {
-    for (const entry of this.streams.values()) entry.stop();
+    this.shuttingDown = true;
+    // Capture the actual children before stopping; the caller waits for them.
+    const children = new Set([...this.childProcesses, ...getActiveProbes()]);
+    for (const entry of this.streams.values()) {
+      if (entry.proc) children.add(entry.proc);
+      for (const proc of entry.statsProcesses) children.add(proc);
+      entry.stop();
+    }
+    for (const proc of children) proc.kill('SIGKILL');
     for (const timer of this.snapshotTimers.values()) clearInterval(timer);
     this.snapshotTimers.clear();
+    return [...children];
   }
 
   stopCamera(cameraId) {
@@ -437,6 +462,7 @@ export class StreamManager extends EventEmitter {
   }
 
   async snapshot(camera, { force = false } = {}) {
+    if (this.shuttingDown) return null;
     const file = this.snapshotPath(camera.id);
     const existing = this.snapshotAge(camera.id);
     if (!force && existing.ageSeconds !== null && existing.ageSeconds < 5) return file;
@@ -460,19 +486,20 @@ export class StreamManager extends EventEmitter {
 
     return new Promise((resolve) => {
       const proc = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'ignore'] });
+      this.snapshotProcesses.add(proc);
+      this.trackChild(proc);
       const timer = setTimeout(() => proc.kill('SIGKILL'), 15_000);
-      proc.on('exit', (code) => {
+      proc.on('error', () => {});
+      proc.on('close', (code) => {
+        this.snapshotProcesses.delete(proc);
         clearTimeout(timer);
         resolve(code === 0 && fs.existsSync(file) ? file : null);
-      });
-      proc.on('error', () => {
-        clearTimeout(timer);
-        resolve(null);
       });
     });
   }
 
   startSnapshotLoop(cameras) {
+    if (this.shuttingDown) return;
     for (const camera of cameras) {
       if (this.snapshotTimers.has(camera.id)) continue;
       const run = () => this.snapshot(camera).catch(() => {});

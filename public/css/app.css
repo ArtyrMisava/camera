@@ -626,3 +626,9 @@ textarea:focus { outline: none; border-color: var(--accent); }
 .manage-camera-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .manage-camera-row span { overflow-wrap: anywhere; }
 @media (max-width: 620px) { .camera-form .row-2 { grid-template-columns: 1fr; } }
+
+.shutdown-card h1 { margin: 0; font-size: 20px; }
+.shutdown-card p { margin: 0; }
+@media (max-width: 620px) {
+  #shutdownBtn { white-space: normal; font-size: 11px; padding: 6px; }
+}

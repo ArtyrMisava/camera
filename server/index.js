@@ -33,6 +33,11 @@ const manager = new StreamManager(config);
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '64kb' }));
+let shuttingDown = false;
+app.use((req, res, next) => {
+  if (shuttingDown) return res.status(503).json({ error: 'Программа завершает работу' });
+  next();
+});
 
 // Файлы HLS нельзя кэшировать: иначе браузер надолго «запоминает» старые сегменты
 app.use('/hls', requireAuth, express.static(HLS_DIR, {
@@ -86,6 +91,24 @@ app.post('/api/logout', (req, res) => {
 app.post('/api/profile/password', requireAuth, (req, res) => {
   const result = changeOwnPassword(req.user.userId, req.body || {});
   if (result.error) return res.status(400).json({ error: result.error });
+  res.json({ ok: true });
+});
+
+// Shutdown must be requested by an authenticated administrator from this PC.
+// Requiring an exact local Origin also prevents cross-site browser requests.
+app.post('/api/shutdown', requireAdmin, (req, res) => {
+  const remote = req.socket.remoteAddress;
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote)) {
+    return res.status(403).json({ error: 'Завершить работу можно только на компьютере, где запущена программа' });
+  }
+  try {
+    const origin = new URL(req.get('origin'));
+    if (!['http:', 'https:'].includes(origin.protocol) || origin.host !== req.get('host') ||
+        !['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)) throw new Error('origin');
+  } catch {
+    return res.status(403).json({ error: 'Запрос должен быть отправлен со страницы программы на этом компьютере' });
+  }
+  res.once('finish', () => setImmediate(shutdown));
   res.json({ ok: true });
 });
 
@@ -285,10 +308,23 @@ server.listen(PORT, HOST, () => {
   console.log('');
 });
 
-function shutdown() {
-  manager.stopAll();
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3_000).unref();
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  server.close();
+  server.closeIdleConnections?.();
+  config.watcher?.close();
+  const children = manager.stopAll();
+  const waitForChild = (child) => {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    return new Promise((resolve) => child.once('close', resolve));
+  };
+  // Give FFmpeg a chance to close its files, then force exit if anything hangs.
+  await Promise.race([
+    Promise.all(children.map(waitForChild)),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ]);
+  process.exit(0);
 }
 
 process.on('SIGINT', shutdown);

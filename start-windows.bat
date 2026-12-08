@@ -27,5 +27,7 @@ echo Starting the camera viewer. Keep this window open.
 echo Open http://localhost:8080 in your browser.
 start "" "http://localhost:8080"
 "%CAMERA_PORTABLE_DIR%\node.exe" --no-warnings server\index.js
-if errorlevel 1 echo The application could not start. Check the message above.
-pause
+if errorlevel 1 (
+  echo The application stopped with an error. Check the message above.
+  pause
+)
