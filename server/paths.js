@@ -30,7 +30,7 @@ function resolveBinary(envVar, npmPackage, npmRelPath, systemName) {
 
   const candidates = [];
   for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (dir) candidates.push(path.join(dir, systemName));
+    if (dir) candidates.push(path.join(dir, process.platform === 'win32' ? `${systemName}.exe` : systemName));
   }
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;

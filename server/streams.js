@@ -2,8 +2,9 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { FFMPEG, HLS_DIR, SNAPSHOT_DIR, FONT_REGULAR } from './paths.js';
+import { FFMPEG, HLS_DIR, SNAPSHOT_DIR } from './paths.js';
 import { buildRtspUrl } from './config.js';
+import { resolveAutoCamera } from './auto-rtsp.js';
 
 const IDLE_STOP_MS = 25_000; // стрим без зрителей живёт ещё 25 с (быстрое переключение не рвёт картинку)
 const STARTUP_TIMEOUT_MS = 20_000;
@@ -18,12 +19,8 @@ function safeName(value) {
 /** Вырезает учётные данные из любых строк ffmpeg — они уходят в клиент и в лог. */
 export function sanitize(text) {
   return String(text)
-    .replace(/rtsp:\/\/[^\s"']*/gi, (match) => match.replace(/\/\/([^:@/\s]+):([^@\s]*)@/, '//$1:***@').replace(/password=[^&.\s]*/gi, 'password=***'))
+    .replace(/rtsp:\/\/[^\s"']*/gi, (match) => match.replace(/\/\/([^:@/\s]+):([^@\s]*)@/, '//$1:***@').replace(/password=[^&\s]*/gi, 'password=***'))
     .replace(/\/\/([^:@/\s]+):([^@\s]+)@/g, '//$1:***@');
-}
-
-function esc(text) {
-  return String(text).replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'");
 }
 
 class CameraStream extends EventEmitter {
@@ -31,7 +28,7 @@ class CameraStream extends EventEmitter {
     super();
     this.camera = camera;
     this.options = options;
-    this.dir = path.join(HLS_DIR, safeName(camera.id));
+    this.dir = path.join(HLS_DIR, `${safeName(camera.id)}-${options.quality}`);
     this.playlist = path.join(this.dir, 'index.m3u8');
     this.proc = null;
     this.status = 'idle'; // idle | starting | live | error | stopped
@@ -45,6 +42,9 @@ class CameraStream extends EventEmitter {
     this.clients = 0;
     this.logTail = [];
     this.lastKnownGood = null;
+    this.resolvedCamera = null;
+    this.resolveController = null;
+    this.hasBeenLive = false;
   }
 
   get quality() {
@@ -58,15 +58,14 @@ class CameraStream extends EventEmitter {
   inputArgs() {
     if (this.camera.demo) {
       // Демо-режим: синтетическая картинка, чтобы интерфейс можно было проверить без железа
-      const label = esc(this.camera.name);
       const source = this.options.quality === 'sub' ? '640x360' : '1280x720';
       return [
         '-re',
         '-f', 'lavfi',
-        '-i', `testsrc2=size=${source}:rate=15,drawtext=fontfile='${FONT_REGULAR}':text='${label}':fontcolor=white:fontsize=h/14:x=(w-tw)/2:y=h/2-th/2:box=1:boxcolor=black@0.6:boxborderw=16`,
+        '-i', `testsrc2=size=${source}:rate=15`,
       ];
     }
-    const url = buildRtspUrl(this.camera, { stream: this.options.stream });
+    const url = buildRtspUrl(this.resolvedCamera || this.camera, { stream: this.options.stream });
     const args = [];
     if (this.camera.transport === 'udp') {
       args.push('-rtsp_transport', 'udp');
@@ -112,8 +111,8 @@ class CameraStream extends EventEmitter {
     return args;
   }
 
-  start() {
-    if (this.proc) return;
+  async start() {
+    if (this.proc || this.resolveController) return;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -123,6 +122,34 @@ class CameraStream extends EventEmitter {
     this.status = 'starting';
     this.error = null;
     this.emit('status', this);
+
+    if (this.camera.vendor === 'auto' && !this.camera.rtsp && !this.resolvedCamera) {
+      const controller = new AbortController();
+      this.resolveController = controller;
+      try {
+        const selected = await (this.options.resolveAutoCamera || resolveAutoCamera)(this.camera, {
+          stream: this.options.stream, signal: controller.signal,
+        });
+        if (controller.signal.aborted || this.resolveController !== controller) return;
+        this.resolvedCamera = selected;
+      } catch (error) {
+        if (controller.signal.aborted || this.resolveController !== controller) return;
+        this.status = 'error';
+        this.error = error.message;
+        this.emit('status', this);
+        // A failed search is not repeated automatically: it could lock the camera account.
+        return;
+      } finally {
+        if (this.resolveController === controller) this.resolveController = null;
+      }
+    }
+
+    // A previous run must not make a new connection appear live prematurely.
+    for (const file of fs.readdirSync(this.dir)) {
+      if (file === 'index.m3u8' || /^seg_\d+\.ts(?:\.tmp)?$/.test(file)) {
+        try { fs.unlinkSync(path.join(this.dir, file)); } catch { /* best effort */ }
+      }
+    }
 
     const args = [
       '-hide_banner',
@@ -163,6 +190,7 @@ class CameraStream extends EventEmitter {
         clearTimeout(this.startupTimer);
         if (this.status !== 'live') {
           this.status = 'live';
+          this.hasBeenLive = true;
           this.attempt = 0;
           this.stats.startedAt = Date.now();
           this.emit('status', this);
@@ -178,7 +206,8 @@ class CameraStream extends EventEmitter {
     };
     this.retryCheck = setTimeout(watchPlaylist, 600);
 
-    proc.on('exit', (code) => {
+    proc.on('error', (error) => { this.error = `Не удалось запустить ffmpeg: ${error.message}`; });
+    proc.on('close', (code) => {
       if (this.proc !== proc) return;
       this.proc = null;
       clearTimeout(this.startupTimer);
@@ -193,7 +222,7 @@ class CameraStream extends EventEmitter {
       this.status = 'error';
       if (!this.error) this.error = `ffmpeg завершился с кодом ${code}`;
       this.emit('status', this);
-      if (this.viewersNeeded) this.scheduleRestart();
+      if (this.viewersNeeded && (this.camera.vendor !== 'auto' || this.hasBeenLive)) this.scheduleRestart();
     });
   }
 
@@ -218,7 +247,7 @@ class CameraStream extends EventEmitter {
       return;
     }
     const { FFPROBE } = await import('./paths.js');
-    const url = buildRtspUrl(this.camera, { stream: this.options.stream });
+    const url = buildRtspUrl(this.resolvedCamera || this.camera, { stream: this.options.stream });
     const args = ['-v', 'error', '-rtsp_transport', this.camera.transport === 'udp' ? 'udp' : 'tcp', '-select_streams', 'v:0',
       '-show_entries', 'stream=width,height,avg_frame_rate,bit_rate', '-of', 'json', url];
     const proc = spawn(FFPROBE, args, { stdio: ['ignore', 'pipe', 'ignore'] });
@@ -255,7 +284,9 @@ class CameraStream extends EventEmitter {
   }
 
   kill(reason = 'stop') {
-    this.stopping = true;
+    this.resolveController?.abort();
+    this.resolveController = null;
+    this.stopping = reason !== 'timeout';
     clearTimeout(this.startupTimer);
     clearTimeout(this.retryCheck);
     const proc = this.proc;
@@ -273,7 +304,7 @@ class CameraStream extends EventEmitter {
   addClient() {
     this.clients += 1;
     this.clearIdleTimer();
-    if (!this.proc && !this.restartTimer) this.start();
+    if (!this.proc && !this.restartTimer && !this.resolveController) this.start();
     else if (!this.proc && this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -284,7 +315,8 @@ class CameraStream extends EventEmitter {
 
   removeClient() {
     this.clients = Math.max(0, this.clients - 1);
-    if (!this.viewersNeeded) this.scheduleIdleStop();
+    if (!this.viewersNeeded && this.resolveController) this.stop();
+    else if (!this.viewersNeeded) this.scheduleIdleStop();
     return this.clients;
   }
 
@@ -361,6 +393,19 @@ export class StreamManager extends EventEmitter {
     return [...this.streams.values()].map((entry) => entry.toJSON());
   }
 
+  reconcileCameras(cameras) {
+    const current = new Map(cameras.map((camera) => [camera.id, camera]));
+    for (const [key, entry] of this.streams) {
+      if (!current.has(entry.camera.id) || JSON.stringify(current.get(entry.camera.id)) !== JSON.stringify(entry.camera)) {
+        entry.stop();
+        this.streams.delete(key);
+      }
+    }
+    for (const timer of this.snapshotTimers.values()) clearInterval(timer);
+    this.snapshotTimers.clear();
+    this.alwaysOnCameras = new Set(cameras.filter((camera) => camera.enabled && camera.warm).map((camera) => camera.id));
+  }
+
   stopAll() {
     for (const entry of this.streams.values()) entry.stop();
     for (const timer of this.snapshotTimers.values()) clearInterval(timer);
@@ -396,25 +441,21 @@ export class StreamManager extends EventEmitter {
     if (!force && existing.ageSeconds !== null && existing.ageSeconds < 5) return file;
 
     const args = ['-hide_banner', '-loglevel', 'error', '-y'];
+    if (camera.vendor === 'auto' && !camera.rtsp) {
+      // Do not start background discovery for list thumbnails.
+      const known = [...this.streams.values()].find((entry) => entry.camera.id === camera.id && entry.resolvedCamera);
+      if (!known) return null;
+      camera = known.resolvedCamera;
+    }
     if (camera.demo) {
       args.push('-f', 'lavfi', '-i', `color=c=#0f172a:s=1280x720`, '-frames:v', '1');
     } else {
       args.push('-rtsp_transport', 'tcp', '-rw_timeout', '8000000', '-i', buildRtspUrl(camera, { stream: camera.stream }));
     }
-    const drawtext = [
-      `fontfile='${FONT_REGULAR}'`,
-      `text='${esc(camera.name)}'`,
-      `fontcolor=white@0.9`,
-      `fontsize=h/24`,
-      `box=1`,
-      `boxcolor=black@0.55`,
-      `boxborderw=8`,
-      `x=12`,
-      `y=h-th-12`,
-    ].join(':');
-    const filters = [`drawtext=${drawtext}`];
-    if (camera.maxWidth) filters.unshift(`scale='min(${camera.maxWidth},iw)':-2`);
-    args.push('-vf', filters.join(','), '-frames:v', '1', '-q:v', '4', file);
+    const filters = [];
+    if (camera.maxWidth) filters.push(`scale='min(${camera.maxWidth},iw)':-2`);
+    if (filters.length) args.push('-vf', filters.join(','));
+    args.push('-frames:v', '1', '-q:v', '4', file);
 
     return new Promise((resolve) => {
       const proc = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'ignore'] });

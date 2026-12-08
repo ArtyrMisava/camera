@@ -104,6 +104,8 @@ async function enterApp() {
   $('#userName').textContent = name;
   $('#userAvatar').textContent = name.slice(0, 1).toUpperCase();
   $('#usersMenuItem').hidden = state.user.role !== 'admin';
+  $('#addCameraBtn').hidden = state.user.role !== 'admin';
+  $('#manageCamerasBtn').hidden = state.user.role !== 'admin';
   setLayout(state.layout, { silent: true });
 
   await loadCameras({ initial: true });
@@ -464,7 +466,7 @@ function updateBadge(tile, status) {
   }
   badge.hidden = false;
   badge.classList.toggle('err', status.status === 'error');
-  const map = { live: 'LIVE', starting: 'запуск…', error: 'нет связи', idle: 'ожидание' };
+  const map = { live: 'LIVE', starting: 'подключение…', error: 'нет связи', idle: 'ожидание' };
   badge.textContent = map[status.status] || status.status;
   if (status.status === 'live') tile.classList.remove('loading');
 }
@@ -579,6 +581,105 @@ function openModal(title, bodyNode) {
 function closeModal() {
   modal.hidden = true;
   $('#modalBody').replaceChildren();
+}
+
+$('#addCameraBtn').addEventListener('click', openCameraForm);
+$('#manageCamerasBtn').addEventListener('click', openCameraManagement);
+
+function openCameraForm() {
+  const form = document.createElement('form');
+  form.className = 'camera-form';
+  form.innerHTML = `
+    <p class="muted">По одному адресу в строке. Для отдельного порта укажите адрес:порт, например 192.168.1.20:8554.</p>
+    <label class="field"><span>IP-адреса или имена устройств</span><textarea name="addresses" rows="4" required placeholder="192.168.1.10&#10;192.168.1.11:8554"></textarea></label>
+    <div class="row-2">
+      <label class="field"><span>RTSP-порт по умолчанию</span><input type="number" name="port" min="1" max="65535" value="554" required /></label>
+      <label class="field"><span>Канал регистратора</span><input type="number" name="channel" min="1" max="999" value="1" required /></label>
+      <label class="field"><span>Название (необязательно)</span><input type="text" name="name" placeholder="Камера" maxlength="100" /></label>
+      <label class="field"><span>Группа</span><input type="text" name="group" placeholder="Например, Вход" maxlength="100" /></label>
+      <label class="field"><span>Логин камеры</span><input type="text" name="username" autocomplete="off" /></label>
+      <label class="field"><span>Пароль камеры</span><input type="password" name="password" autocomplete="new-password" /></label>
+    </div>
+    <label class="field"><span>Модель или серия устройства</span>
+      <select name="vendor" required>
+        <option value="auto" selected>Автоматически — Optimus / Amatek</option>
+        <optgroup label="Optimus">
+          <option value="optimus-prime">Optimus Prime</option>
+          <option value="optimus-ip-e">Optimus IP-E / XMEye</option>
+          <option value="optimus-ip-p-2mp">Optimus IP-P — 2 Мп (/0, /1)</option>
+          <option value="optimus-ip-p-multimp">Optimus IP-P — 3–8 Мп (/ch00/0, /ch00/1)</option>
+        </optgroup>
+        <optgroup label="Amatek">
+          <option value="amatek-xmeye">Amatek IP / NVR — XMEye (&amp;)</option>
+          <option value="amatek-xmeye-underscore">Amatek IP — XMEye (_)</option>
+          <option value="amatek-ip">Amatek IP — /0, /1</option>
+          <option value="amatek-nvr">Amatek NVR F-серии</option>
+        </optgroup>
+        <optgroup label="Другие">
+          <option value="generic">Streaming/Channels или свой путь</option>
+        </optgroup>
+      </select>
+    </label>
+    <p class="muted">Автоматический режим проверяет распространённые пути на указанном адресе и порту. Первый запуск может занять несколько минут. Для IP-камеры обычно канал 1; для регистратора укажите нужный канал.</p>
+    <label class="field"><span>Свой RTSP-путь (необязательно)</span><input type="text" name="path" placeholder="/live или /Streaming/Channels/101" /></label>
+    <p class="muted">Путь зависит от модели камеры. Он заменяет выбранный шаблон; можно использовать {channel} и {stream}. Логин и пароль вводите в отдельных полях: данные сохраняются на компьютере в открытом виде.</p>
+    <p class="auth-error" hidden></p>
+    <div class="actions"><button class="btn btn-primary" type="submit">Добавить</button></div>`;
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(form));
+    data.addresses = data.addresses.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const errorBox = $('.auth-error', form);
+    const button = $('button[type=submit]', form);
+    button.disabled = true;
+    try {
+      const result = await api.addCameras(data);
+      closeModal();
+      state.soloCameraId = null;
+      state.pinnedSelection = false;
+      state.activeGroup = 'all';
+      state.search = '';
+      $('#search').value = '';
+      if (result.ids.length > slotsForLayout()) setLayout(sideForCount(result.ids.length), { silent: true });
+      await loadCameras({ initial: true });
+      const ids = result.ids.slice(0, slotsForLayout());
+      applyLayout(ids);
+      toast(`Добавлено камер: ${result.ids.length}`, 'ok');
+    } catch (error) {
+      errorBox.textContent = error.message;
+      errorBox.hidden = false;
+    } finally { button.disabled = false; }
+  });
+  openModal('Добавить камеры', form);
+}
+
+function openCameraManagement() {
+  const box = document.createElement('div');
+  const render = () => {
+    box.innerHTML = '<p class="muted">Удаление убирает устройство из списка. Чтобы изменить адрес или порт, удалите запись и добавьте её заново.</p>';
+    for (const camera of state.cameras) {
+      const row = document.createElement('div');
+      row.className = 'manage-camera-row';
+      const text = document.createElement('span');
+      text.textContent = `${camera.name} · ${camera.demo ? 'демо' : `${camera.host}:${camera.port}`}`;
+      const button = document.createElement('button');
+      button.className = 'btn btn-sm btn-danger';
+      button.textContent = 'Удалить';
+      button.addEventListener('click', async () => {
+        if (!confirm(`Удалить камеру «${camera.name}»?`)) return;
+        try {
+          await api.deleteCamera(camera.id);
+          await loadCameras({ initial: true });
+          render();
+          toast('Камера удалена', 'ok');
+        } catch (error) { toast(error.message, 'error'); }
+      });
+      row.append(text, button);
+      box.append(row);
+    }
+  };
+  render();
+  openModal('Управление камерами', box);
 }
 
 function openPasswordModal() {
